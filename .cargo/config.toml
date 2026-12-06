@@ -1,0 +1,3 @@
+[env]
+# openvino-sys links against this OpenVINO (the GenAI release archive) at build time
+OPENVINO_INSTALL_DIR = { value = "third_party/ov", relative = true }

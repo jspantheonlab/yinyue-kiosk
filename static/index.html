@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Digital Human</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --bg: #0e0f12; --panel: #181a20; --fg: #e8e8ea; --muted: #8a8d96; --accent: #4f8cff; --rec: #e5484d; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 18px system-ui, sans-serif; height: 100vh; height: 100dvh; /* dvh: the visible area on phones, not under the URL bar */
+         display: grid; grid-template-rows: 1fr auto auto; overflow: hidden; }
+  #stage { display: flex; justify-content: center; align-items: center; min-height: 0; overflow: hidden; }
+  video, canvas { max-width: 100%; max-height: 100%; }
+  /* whatever sits behind a transparent avatar: swap for the venue's backdrop */
+  #stage { background: radial-gradient(ellipse at 50% 40%, #2b3550 0%, #12151d 70%); }
+  #c { align-self: flex-end; } /* the cut-out body ends at the frame bottom: stand it on the panel */
+  .offscreen { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  #log { max-height: 22vh; overflow-y: auto; padding: 8px 16px; display: flex; flex-direction: column; gap: 6px; }
+  .msg { max-width: 80%; padding: 8px 12px; border-radius: 12px; background: var(--panel); }
+  .user { align-self: flex-end; background: var(--accent); color: #fff; }
+  form { display: flex; flex-wrap: wrap; gap: 10px; padding: 12px 16px max(16px, env(safe-area-inset-bottom)); }
+  input { flex: 1 1 160px; min-width: 0; font: inherit; padding: 12px 14px; border-radius: 10px; border: 1px solid #333;
+          background: var(--panel); color: var(--fg); }
+  button { font: inherit; border: 0; border-radius: 10px; padding: 0 18px; min-height: 52px; color: #fff;
+           background: var(--accent); cursor: pointer; touch-action: none; user-select: none; }
+  #mic.rec { background: var(--rec); }
+  #hf { background: var(--panel); border: 1px solid #333; }
+  #hf[aria-pressed="true"] { background: var(--rec); border-color: var(--rec); }
+  #status { color: var(--muted); font-size: 14px; padding: 0 16px; min-height: 1em; }
+  /* phones: message + Send on one row, the two mic buttons on the next; chat history over the bottom of the avatar */
+  @media (max-width: 600px) {
+    body { font-size: 16px; grid-template-rows: 1fr auto; }
+    #stage { grid-row: 1; grid-column: 1; }
+    #log { grid-row: 1; grid-column: 1; align-self: end; max-height: 30%; z-index: 1; padding: 8px 12px;
+           mask-image: linear-gradient(to bottom, transparent, #000 24px); }
+    .msg { max-width: 88%; background: rgba(24, 26, 32, 0.85); backdrop-filter: blur(6px); }
+    .user { background: rgba(79, 140, 255, 0.9); }
+    form { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; padding: 8px 12px max(12px, env(safe-area-inset-bottom)); }
+    #t { grid-column: 1 / 3; grid-row: 1; padding: 10px 12px; }
+    form > button:last-child { grid-column: 3; grid-row: 1; min-height: 44px; }
+    #mic { grid-column: 1 / 3; grid-row: 2; min-height: 56px; }
+    #hf { grid-column: 3; grid-row: 2; min-height: 56px; padding: 0 12px; font-size: 14px; }
+    #status { padding: 0 12px; font-size: 13px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"><video id="v" autoplay playsinline muted poster="/avatar.jpg" aria-label="Avatar"></video><canvas id="c" hidden aria-label="Avatar"></canvas></div>
+<div id="log" aria-live="polite"></div>
+<div>
+  <div id="status" role="status">connecting…</div>
+  <form id="f">
+    <button type="button" id="mic" aria-label="Hold to talk">Hold to talk</button>
+    <button type="button" id="hf" aria-pressed="false">Hands-free</button>
+    <input id="t" placeholder="…or type a message" autocomplete="off" aria-label="Message">
+    <button>Send</button>
+  </form>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const v = $('v'), log = $('log'), status = $('status');
+let busy = false, speaking = false, botEl = null, turn = 0;
+
+function add(cls, text) {
+  const d = document.createElement('div'); d.className = 'msg ' + cls; d.textContent = text;
+  log.append(d); log.scrollTop = log.scrollHeight; return d;
+}
+function idleStatus() { status.textContent = busy ? 'Thinking…' : hf ? 'Hands-free: listening' : ''; }
+function unmute() { v.muted = false; v.play().catch(() => {}); } // browsers only allow sound after a user gesture
+
+// Video + voice arrive as one WebRTC stream (idle loop between sentences); the socket carries text and signalling.
+const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+ws.binaryType = 'arraybuffer';
+const pc = new RTCPeerConnection();
+pc.addTransceiver('video', { direction: 'recvonly' });
+pc.addTransceiver('audio', { direction: 'recvonly' });
+pc.ontrack = (e) => { // try with sound (kiosk Chromium allows it); otherwise start muted until the first tap
+  if (v.srcObject === e.streams[0]) return;
+  v.srcObject = e.streams[0]; v.muted = false;
+  v.play().catch(() => { v.muted = true; v.play(); });
+};
+ws.onopen = async () => {
+  status.textContent = 'Hold the mic to talk, or type below';
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise((done) => { // send one complete offer (no trickle ICE)
+    pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && done();
+    if (pc.iceGatheringState === 'complete') done(); setTimeout(done, 1500);
+  });
+  ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
+};
+ws.onclose = () => status.textContent = 'Disconnected – reload the page';
+ws.onmessage = (e) => {
+  if (typeof e.data !== 'string') return;
+  const m = JSON.parse(e.data);
+  if (m.type === 'answer') { if (m.alpha) transparent(); return void pc.setRemoteDescription({ type: 'answer', sdp: m.sdp }); }
+  if (m.type === 'speaking') { speaking = m.on; if (speaking) status.textContent = 'Speaking…'; else idleStatus(); return; }
+  if (m.turn !== turn) return; // stale reply from an interrupted turn
+  if (m.type === 'user') add('user', m.text || '(didn’t catch that)');
+  else if (m.type === 'bot') { botEl ??= add('bot', ''); botEl.textContent = (botEl.textContent + m.text).replace(/<\/?think>/g, '').trimStart(); log.scrollTop = log.scrollHeight; }
+  else { busy = false; botEl = null; if (m.type === 'error') status.textContent = 'Error: ' + m.text; else if (!speaking) idleStatus(); }
+};
+
+// Transparent avatar: the stream carries the picture on top and its cut-out mask below; recombine them on the GPU.
+function transparent() {
+  const c = $('c'), gl = c.getContext('webgl', { premultipliedAlpha: false });
+  if (!gl) return; // no WebGL: show the stacked video as is
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, 'attribute vec2 p; varying vec2 uv; void main() { uv = vec2(p.x + 1.0, 1.0 - p.y) * 0.5; gl_Position = vec4(p, 0.0, 1.0); }'));
+  // picture = top 4/5 of the video; the strip below holds the mask at half size, its top half left and bottom half right.
+  // Drawn at screen resolution, averaging up to 4x4 samples per screen pixel (the browser's own downscale of a 2K frame
+  // to phone size aliases: jagged edges); each mask sample is cleaned of compression noise first.
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, 'precision highp float; varying vec2 uv; uniform sampler2D t; uniform vec2 s, d;' +
+    ' vec4 px(vec2 u) { u = clamp(u, 0.0, 1.0); vec2 e = 0.5 / s; float l = u.y < 0.5 ? 0.0 : 0.5;' + // clamp to texel centres inside each region: no bleed across the seams
+    '  vec2 m = clamp(vec2(l + u.x * 0.5, 0.8 + (u.y - l) * 0.4), vec2(l + e.x, 0.8 + e.y), vec2(l + 0.5 - e.x, 1.0 - e.y));' +
+    '  float a = smoothstep(0.06, 0.94, texture2D(t, m).r);' +
+    '  return vec4(texture2D(t, vec2(u.x, min(u.y * 0.8, 0.8 - e.y))).rgb * a, a); }' +
+    ' void main() { vec2 r = vec2(s.x, s.y * 0.8) / d; int n = int(clamp(ceil(max(r.x, r.y)), 1.0, 4.0)); vec4 c = vec4(0.0);' +
+    '  for (int i = 0; i < 4; i++) { if (i >= n) break; for (int j = 0; j < 4; j++) { if (j >= n) break;' +
+    '   c += px(uv + (vec2(float(i), float(j)) + 0.5 - float(n) * 0.5) / (float(n) * d)); } }' +
+    '  c /= float(n * n); gl_FragColor = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(0.0), c.a); }'));
+  gl.linkProgram(p); gl.useProgram(p); const size = gl.getUniformLocation(p, 's'), dst = gl.getUniformLocation(p, 'd');
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  v.classList.add('offscreen'); c.hidden = false; // the video keeps playing (and carries the voice), only the canvas is seen
+  // size the canvas to the space it is shown in (CSS px x devicePixelRatio, at most the source size)
+  const stage = $('stage'); let last = -1, fitted = false;
+  const fit = () => {
+    if (!v.videoWidth) return;
+    const ar = v.videoWidth / (v.videoHeight * 0.8), w = Math.min(stage.clientWidth, stage.clientHeight * ar);
+    c.style.width = w + 'px'; c.style.height = w / ar + 'px';
+    const k = Math.min(1, (w * devicePixelRatio) / v.videoWidth);
+    c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * 0.8 * k);
+    gl.viewport(0, 0, c.width, c.height); gl.uniform2f(size, v.videoWidth, v.videoHeight); gl.uniform2f(dst, c.width, c.height); last = -1; fitted = true;
+  };
+  new ResizeObserver(fit).observe(stage); v.addEventListener('resize', fit);
+  const draw = () => {
+    if (v.readyState >= 2 && v.videoWidth && v.currentTime !== last) { // redraw only on a new video frame (25 fps, not 60-120)
+      if (!fitted) fit();
+      last = v.currentTime;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, v);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    requestAnimationFrame(draw); // not requestVideoFrameCallback: an invisible video may not report frames
+  };
+  draw();
+}
+
+function start() { // new request: everything tagged with an older turn is dropped
+  unmute(); turn = (turn + 1) & 0xffff; botEl = null; busy = true;
+}
+
+$('f').onsubmit = (e) => {
+  e.preventDefault();
+  const text = $('t').value.trim(); if (!text || ws.readyState !== 1) return;
+  start(); add('user', text); $('t').value = ''; status.textContent = 'Thinking…';
+  ws.send(JSON.stringify({ type: 'chat', text, turn }));
+};
+
+// Mic capture: 16 kHz mono via an AudioWorklet, delivered as 128-sample (8 ms) blocks.
+const worklet = `registerProcessor('cap', class extends AudioWorkletProcessor {
+  process(i) { if (i[0][0]) this.port.postMessage(i[0][0].slice()); return true; } });`;
+async function openMic(onBlock) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], { type: 'text/javascript' })));
+  const node = new AudioWorkletNode(ctx, 'cap');
+  node.port.onmessage = (m) => onBlock(m.data);
+  ctx.createMediaStreamSource(stream).connect(node);
+  return { stream, ctx, close() { stream.getTracks().forEach((t) => t.stop()); ctx.close(); } };
+}
+function sendSpeech(blocks) { // [u16 turn][pcm16...]
+  start();
+  const n = blocks.reduce((a, b) => a + b.length, 0), pcm = new Int16Array(n + 1);
+  pcm[0] = turn; let o = 1;
+  for (const b of blocks) for (const s of b) pcm[o++] = Math.max(-1, Math.min(1, s)) * 32767;
+  status.textContent = 'Thinking…'; ws.send(pcm.buffer);
+}
+function bargeIn() { // the server drops the queued speech; the stream returns to the idle loop
+  if (busy || speaking) { turn = (turn + 1) & 0xffff; botEl = null; busy = false; ws.send('{"type":"stop"}'); }
+}
+
+// Push-to-talk (also interrupts the avatar).
+let mic = null, chunks = [];
+async function micDown(e) {
+  e.preventDefault(); if (mic || ws.readyState !== 1) return;
+  bargeIn(); unmute(); chunks = [];
+  try {
+    mic = await openMic((b) => chunks.push(b));
+    $('mic').classList.add('rec'); status.textContent = 'Listening… release to send';
+  } catch (err) { status.textContent = 'Microphone unavailable: ' + err.message; }
+}
+function micUp() {
+  if (!mic) return;
+  mic.close(); mic = null; $('mic').classList.remove('rec');
+  if (chunks.length * 128 < 16000 * 0.3) { status.textContent = 'Too short – hold the button while you speak'; return; }
+  sendSpeech(chunks);
+}
+$('mic').addEventListener('pointerdown', micDown);
+['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) => $('mic').addEventListener(ev, micUp));
+
+// Hands-free: energy VAD with an adaptive noise floor. Paused while the avatar thinks or talks,
+// so its own voice can't trigger a turn (interrupt with the button instead).
+const VAD = { START: 19, END: 88, PRE: 38, MIN: 50, MAX: 16000 * 15 / 128 }; // blocks of 8 ms: 150 ms, 700 ms, 300 ms, 400 ms, 15 s
+let hf = null, vad;
+function vadReset() { vad = { floor: vad?.floor ?? 0.003, on: false, voiced: 0, silent: 0, pre: [], buf: [] }; }
+function vadBlock(b) {
+  if (busy || speaking || mic) { vadReset(); return; }
+  let e = 0; for (const s of b) e += s * s;
+  const rms = Math.sqrt(e / b.length), loud = rms > Math.max(vad.floor * 3, 0.01);
+  if (!vad.on) {
+    vad.pre.push(b); if (vad.pre.length > VAD.PRE) vad.pre.shift();
+    if (!loud) vad.floor = 0.95 * vad.floor + 0.05 * rms;
+    vad.voiced = loud ? vad.voiced + 1 : 0;
+    if (vad.voiced >= VAD.START) { vad.on = true; vad.buf = vad.pre.slice(); vad.silent = 0; status.textContent = 'Listening…'; }
+  } else {
+    vad.buf.push(b); vad.silent = loud ? 0 : vad.silent + 1;
+    if (vad.silent >= VAD.END || vad.buf.length >= VAD.MAX) {
+      const speech = vad.buf.slice(0, vad.buf.length - vad.silent + 12); // trim trailing silence, keep ~100 ms
+      vadReset();
+      if (speech.length >= VAD.MIN) sendSpeech(speech); else status.textContent = 'Hands-free: listening';
+    }
+  }
+}
+$('hf').onclick = async () => {
+  if (hf) { hf.close(); hf = null; $('hf').setAttribute('aria-pressed', 'false'); status.textContent = ''; return; }
+  unmute(); vadReset();
+  try {
+    hf = await openMic(vadBlock);
+    $('hf').setAttribute('aria-pressed', 'true'); status.textContent = 'Hands-free: listening';
+  } catch (err) { status.textContent = 'Microphone unavailable: ' + err.message; }
+};
+</script>
+</body>
+</html>

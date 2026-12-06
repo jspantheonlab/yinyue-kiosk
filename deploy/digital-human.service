@@ -1,0 +1,16 @@
+# systemd user unit: starts the server at boot (user lingering is on).
+# install: cp deploy/digital-human.service ~/.config/systemd/user/ && systemctl --user enable --now digital-human
+[Unit]
+Description=Digital human kiosk server (Rust + OpenVINO)
+After=network.target
+
+[Service]
+WorkingDirectory=/home/pepsi/.t3/scratch/2026-12-04-loop-use-openvino-to-inference-db2ff5aa
+ExecStart=/home/pepsi/.t3/scratch/2026-12-04-loop-use-openvino-to-inference-db2ff5aa/target/release/avatar serve assets/fox5.json 8080
+Restart=on-failure
+RestartSec=3
+# per-model devices once GPU/NPU drivers are installed:
+# Environment=OV_DEVICE=NPU LLM_DEVICE=GPU ASR_DEVICE=GPU TTS_DEVICE=CPU SR_DEVICE=GPU
+
+[Install]
+WantedBy=default.target

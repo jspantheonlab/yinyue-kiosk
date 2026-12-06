@@ -1,0 +1,36 @@
+[package]
+name = "avatar"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = { version = "0.1.92", default-features = false }
+axum = { version = "0.8.9", features = ["ws"] }
+bytes = "1.12.2"
+cpal = "0.18.2"
+env_logger = "0.11.12"
+futures-channel = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+gpui = "0.2.2"
+hound = "3.5.1"
+image = "0.25.10"
+openh264 = "0.9"
+opentelemetry = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics", "trace", "logs"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["metrics", "trace", "logs"] }
+openvino = "0.11.2"
+opus = "0.4"
+rtc = { version = "0.21.2", default-features = false }
+rustfft = "6.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["full"] }
+unicode-segmentation = "1.13.3"
+webrtc = "0.21"
+
+[patch.crates-io]
+# xattr 0.2.3 (via gpui's http client) does not build with current libc on Linux: ENOATTR -> ENODATA
+xattr = { path = "patches/xattr" }
+# gpui 0.2.2 compiles its Windows shaders with fxc.exe at build time; patched to compile them at startup (D3DCompile), so Windows builds cross-compile from Linux
+gpui = { path = "patches/gpui" }
