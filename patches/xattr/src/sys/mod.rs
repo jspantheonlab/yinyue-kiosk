@@ -8,9 +8,10 @@ macro_rules! platforms {
             #[cfg(any($(target_os = $platform),*))]
             pub use self::$module::*;
 
-            #[cfg(any($(target_os = $platform),*))]
-            #[cfg(target_os = "linux")] pub const ENOATTR: ::libc::c_int = ::libc::ENODATA; // the same errno; newer libc dropped the alias
-            #[cfg(not(target_os = "linux"))] pub const ENOATTR: ::libc::c_int = ::libc::ENOATTR;
+            #[cfg(all(any($(target_os = $platform),*), target_os = "linux"))]
+            pub const ENOATTR: ::libc::c_int = ::libc::ENODATA; // the same errno; newer libc dropped the alias
+            #[cfg(all(any($(target_os = $platform),*), not(target_os = "linux")))]
+            pub const ENOATTR: ::libc::c_int = ::libc::ENOATTR;
         )*
 
         #[cfg(all(feature = "unsupported", not(any($($(target_os = $platform),*),*))))]
