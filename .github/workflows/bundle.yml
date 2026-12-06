@@ -18,7 +18,7 @@ jobs:
         include:
           - { os: linux, runner: ubuntu-24.04, archive: Yinyue-linux.tar.zst }
           - { os: windows, runner: ubuntu-24.04, archive: Yinyue-windows.zip }
-          - { os: macos, runner: macos-14, archive: Yinyue-macos.tar.gz }
+          - { os: macos, runner: macos-15, archive: Yinyue-macos.tar.gz }
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
           df -h /
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.os == 'windows' && 'x86_64-pc-windows-gnu' || '' }}
@@ -47,7 +47,7 @@ jobs:
         run: |
           rm -rf dist/Yinyue-${{ matrix.os }} target
           cd dist && split -b 1900m ${{ matrix.archive }} ${{ matrix.archive }}.part- && rm ${{ matrix.archive }} && ls -la
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: Yinyue-${{ matrix.os }}
           path: dist/${{ matrix.archive }}.part-*

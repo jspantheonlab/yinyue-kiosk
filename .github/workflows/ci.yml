@@ -17,12 +17,12 @@ jobs:
       matrix:
         include:
           - { os: linux, runner: ubuntu-24.04 }
-          - { os: macos, runner: macos-14 }
+          - { os: macos, runner: macos-15 }
           - { os: windows, runner: ubuntu-24.04 }
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.os == 'windows' && 'x86_64-pc-windows-gnu' || '' }}
