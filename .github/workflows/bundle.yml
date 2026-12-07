@@ -1,11 +1,17 @@
 # Package the desktop app for Linux, Windows and macOS (Apple Silicon): deploy/fetch.sh + deploy/package.sh.
-# Run it from the Actions tab (artifacts kept 7 days), or push a tag v* to attach the bundles to a GitHub release.
+# Run it from the Actions tab (artifacts kept 7 days). To publish a release: run it with a version (e.g. v0.2.0), or push a
+# tag v*. The release is made only after all three bundles have built, so a failed build never leaves a partial release.
 # A bundle is ~4 GB, over the 2 GB limit per release file, so archives are split into parts: <archive>.part-aa, -ab, ...
 name: bundle
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version to create, e.g. v0.2.0 (tags the commit you run from). Empty = bundles only, no release'
+        required: false
+        default: ''
 permissions:
   contents: write
 env:
@@ -53,12 +59,31 @@ jobs:
           path: dist/${{ matrix.archive }}.part-*
           compression-level: 0
           retention-days: 7
-      - name: attach to the release
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ github.token }}
+
+  release:
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/') || inputs.version != ''
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.version || github.ref_name }}
+    steps:
+      - name: free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - name: create the release
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes \
-            "Desktop app bundles. Each archive is split into parts: join them, then unpack.
-          Linux/macOS: \`cat Yinyue-linux.tar.zst.part-* > Yinyue-linux.tar.zst\` (macOS: Yinyue-macos.tar.gz). Windows (cmd): \`copy /b Yinyue-windows.zip.part-aa + Yinyue-windows.zip.part-ab + Yinyue-windows.zip.part-ac Yinyue-windows.zip\` (list every part). See README.txt inside." || true
-          gh release upload "$GITHUB_REF_NAME" dist/${{ matrix.archive }}.part-* --clobber
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] || { echo "version must look like v1.2.3, got '$TAG'"; exit 1; }
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "銀月 $TAG" --notes "Desktop app bundles for Linux (x86-64), Windows (x86-64) and macOS (Apple Silicon), built from $GITHUB_SHA.
+          Each archive is split into parts (GitHub allows 2 GB per file): download all parts of one archive, join them, then unpack.
+          - Linux: \`cat Yinyue-linux.tar.zst.part-* > Yinyue-linux.tar.zst && tar --zstd -xf Yinyue-linux.tar.zst\`
+          - macOS: \`cat Yinyue-macos.tar.gz.part-* > Yinyue-macos.tar.gz && tar -xzf Yinyue-macos.tar.gz && xattr -dr com.apple.quarantine Yinyue-macos\`
+          - Windows (cmd): \`copy /b Yinyue-windows.zip.part-aa + Yinyue-windows.zip.part-ab Yinyue-windows.zip\` (list every part), then unzip.
+          See README.txt inside."
+      - name: upload the bundles
+        run: |
+          for os in linux windows macos; do   # one at a time: ~4 GB each
+            gh run download "$GITHUB_RUN_ID" -n "Yinyue-$os" -D parts
+            gh release upload "$TAG" parts/*
+            rm -rf parts
+          done
