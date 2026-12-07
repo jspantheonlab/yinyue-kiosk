@@ -46,8 +46,16 @@ echo "== GPT-SoVITS"
 if [ ! -d "$GSV/.git" ]; then
   git init -q "$GSV"; git -C "$GSV" fetch -q --depth 1 https://github.com/RVC-Boss/GPT-SoVITS "$GSV_COMMIT"; git -C "$GSV" checkout -q FETCH_HEAD
 fi
-[ -f "$PM/v2Pro/s2Gv2Pro.pth" ] || hf lj1995/GPT-SoVITS --revision 8f8857563c040d542de108a2c18b0425abd6c9c5 --local-dir "$PM" \
-  --include 'chinese-hubert-base/*' 'chinese-roberta-wwm-ext-large/*' s1v3.ckpt v2Pro/s2Gv2Pro.pth sv/pretrained_eres2netv2w24s4ep4.ckpt
+if [ ! -f "$PM/v2Pro/s2Gv2Pro.pth" ] || [ ! -f "$PM/chinese-hubert-base/pytorch_model.bin" ] || \
+   [ ! -f "$PM/chinese-roberta-wwm-ext-large/pytorch_model.bin" ] || [ ! -f "$PM/s1v3.ckpt" ] || \
+   [ ! -f "$PM/sv/pretrained_eres2netv2w24s4ep4.ckpt" ]; then
+  hf lj1995/GPT-SoVITS --revision 8f8857563c040d542de108a2c18b0425abd6c9c5 --local-dir "$PM" \
+    --include 'chinese-hubert-base/*' \
+    --include 'chinese-roberta-wwm-ext-large/*' \
+    --include s1v3.ckpt \
+    --include v2Pro/s2Gv2Pro.pth \
+    --include sv/pretrained_eres2netv2w24s4ep4.ckpt
+fi
 rm -rf "$PM/.cache"
 if [ ! -f "$GSV/GPT_SoVITS/text/G2PWModel/g2pW.onnx" ]; then
   curl -fL --retry 3 -o third_party/G2PWModel.zip https://huggingface.co/XXXXRT/GPT-SoVITS-Pretrained/resolve/main/G2PWModel.zip

@@ -68,6 +68,16 @@ echo "== voice service (GPT-SoVITS + Python $PY_VER)"
 rsync -a --exclude .git --exclude '__pycache__' --exclude 'G2PWModel_1.1.zip' --exclude 'gsv-v2final-pretrained' \
   --exclude docs --exclude Docker --exclude '*.ipynb' "$GSV/" "$OUT/gsv/GPT-SoVITS/"
 cp deploy/gsv_tts.yaml "$OUT/gsv/tts.yaml"
+for f in \
+  pretrained_models/chinese-hubert-base/pytorch_model.bin \
+  pretrained_models/chinese-roberta-wwm-ext-large/pytorch_model.bin \
+  pretrained_models/s1v3.ckpt \
+  pretrained_models/v2Pro/s2Gv2Pro.pth \
+  pretrained_models/sv/pretrained_eres2netv2w24s4ep4.ckpt \
+  pretrained_models/fast_langdetect/lid.176.bin \
+  text/G2PWModel/g2pW.onnx; do
+  [ -s "$OUT/gsv/GPT-SoVITS/GPT_SoVITS/$f" ] || { echo "missing required GPT-SoVITS file: $f"; exit 1; }
+done
 if [ "$OS" = windows ]; then
   # python-build-standalone for Windows, packages installed for Windows (wheels only)
   PBS=$(uv python list --all-platforms --show-urls | grep -oE "https://[^ ]*cpython-$PY_VER\.[0-9]+%2B[0-9]+-x86_64-pc-windows-msvc-install_only_stripped\.tar\.gz" | head -1)
