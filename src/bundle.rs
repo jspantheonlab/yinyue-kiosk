@@ -132,6 +132,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// True on Apple Silicon (macOS arm64 or iOS) when pure-Rust Candle Metal weights are used.
+#[allow(dead_code)]
 pub fn use_metal() -> bool {
     #[cfg(target_os = "ios")]
     {

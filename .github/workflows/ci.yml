@@ -19,14 +19,13 @@ jobs:
           - { os: linux, runner: ubuntu-24.04 }
           - { os: macos, runner: macos-15 }
           - { os: windows, runner: ubuntu-24.04 }
-          - { os: ios, runner: macos-15 }
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'windows' && 'x86_64-pc-windows-gnu' || (matrix.os == 'ios' && 'aarch64-apple-ios' || '') }}
+          targets: ${{ matrix.os == 'windows' && 'x86_64-pc-windows-gnu' || '' }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
@@ -34,20 +33,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq libasound2-dev libssl-dev libwayland-client0 libxkbcommon0 libxcb1 libvulkan1 ocl-icd-libopencl1 \
+          sudo apt-get install -yq libasound2-dev libssl-dev libwayland-client0 libxkbcommon0 libxcb1 libvulkan1 mesa-vulkan-drivers ocl-icd-libopencl1 \
             ${{ matrix.os == 'windows' && 'mingw-w64' || '' }}
       - name: OpenVINO GenAI
-        if: matrix.os != 'ios'
         run: deploy/fetch.sh ${{ matrix.os }} --ov-only
-      - name: iOS Wav2Lip weights
-        if: matrix.os == 'ios'
-        run: deploy/fetch.sh ios --w2l-only
       - name: build and test
-        if: matrix.os != 'windows' && matrix.os != 'ios'
+        if: matrix.os != 'windows'
         run: cargo test --release
       - name: cross-build Windows exe
         if: matrix.os == 'windows'
         run: OPENVINO_SKIP_LINKING=1 OPENVINO_INSTALL_DIR=$(readlink -f third_party/ov-win) cargo build --release --target x86_64-pc-windows-gnu
+
+  # Run iOS after the desktop matrix so macos and ios never contend for limited GitHub macos-15 arm64 slots.
+  ios:
+    name: ios
+    needs: [build]
+    if: always() && !cancelled()
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: iOS Wav2Lip weights
+        run: deploy/fetch.sh ios --w2l-only
       - name: build and package iOS app
-        if: matrix.os == 'ios'
         run: deploy/package-ios.sh --target device --release --no-sign --ipa

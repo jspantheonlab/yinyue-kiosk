@@ -58,6 +58,7 @@ pub struct Check {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
     /// Set true when re-checking from inside a running app whose web server already owns `PORT`.
+    #[allow(dead_code)]
     pub web_serving: bool,
 }
 

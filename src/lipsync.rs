@@ -215,6 +215,7 @@ impl Engine {
         Ok(Self(crate::metal_lipsync::MetalWav2Lip::new(safetensors_path)?))
     }
 
+    #[allow(dead_code)]
     pub fn has_sr(&self) -> bool {
         false
     }

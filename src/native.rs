@@ -2357,7 +2357,7 @@ mod tests {
     fn headless_offscreen_render_snapshots_and_frame_budget() {
         use rune::render::{write_png, Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
 
-        let Some(gpu) = Gpu::test_headless() else {
+        let Some(gpu) = Gpu::try_new(Gpu::instance(), None).ok() else {
             return; // bare CI host without Vulkan/Metal/DX12 adapter
         };
         let (w, h) = (540u32, 860u32);
@@ -2515,7 +2515,7 @@ mod tests {
 
         // Transition to Avatar screen with Chinese chat bubbles (reuse one Renderer per Runtime for glyph atlas)
         let snap_dir = std::env::var("RUNE_SNAP_DIR").ok().map(std::path::PathBuf::from);
-        let gpu = Gpu::test_headless();
+        let gpu = snap_dir.as_ref().and_then(|_| Gpu::try_new(Gpu::instance(), None).ok());
         let mut pm_renderer = gpu.as_ref().map(|g| (Renderer::new(&g.device, OFFSCREEN_FORMAT), Offscreen::new(&g.device, 430, 932)));
         if let (Some(gpu), Some(dir), Some((renderer, target_pm))) = (&gpu, &snap_dir, pm_renderer.as_mut()) {
             std::fs::create_dir_all(dir).unwrap();

@@ -26,7 +26,6 @@ jobs:
           - { os: linux, runner: ubuntu-24.04, archive: Yinyue-linux.tar.zst }
           - { os: windows, runner: ubuntu-24.04, archive: Yinyue-windows.zip }
           - { os: macos, runner: macos-15, archive: Yinyue-macos.tar.gz }
-          - { os: ios, runner: macos-15, archive: Yinyue-ios.ipa }
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -39,7 +38,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'windows' && 'x86_64-pc-windows-gnu' || (matrix.os == 'ios' && 'aarch64-apple-ios' || '') }}
+          targets: ${{ matrix.os == 'windows' && 'x86_64-pc-windows-gnu' || '' }}
       - name: system packages
         if: runner.os == 'Linux'
         run: |
@@ -47,31 +46,47 @@ jobs:
           sudo apt-get install -yq libasound2-dev libssl-dev libwayland-client0 libxkbcommon0 libxcb1 libvulkan1 ocl-icd-libopencl1 \
             zstd zip ${{ matrix.os == 'windows' && 'mingw-w64' || '' }}
       - name: fetch models and OpenVINO
-        if: matrix.os != 'ios'
         run: deploy/fetch.sh ${{ matrix.os }}
-      - name: fetch iOS Wav2Lip weights
-        if: matrix.os == 'ios'
-        run: deploy/fetch.sh ios --w2l-only
       - name: package desktop
-        if: matrix.os != 'ios'
         run: deploy/package.sh ${{ matrix.os }}
-      - name: package iOS .ipa
-        if: matrix.os == 'ios'
-        run: deploy/package-ios.sh --target device --release --no-sign --ipa
       - name: split desktop archives into parts
-        if: matrix.os != 'ios'
         run: |
           rm -rf dist/Yinyue-${{ matrix.os }} target
           cd dist && split -b 1900m ${{ matrix.archive }} ${{ matrix.archive }}.part- && rm ${{ matrix.archive }} && ls -la
       - uses: actions/upload-artifact@v5
         with:
           name: Yinyue-${{ matrix.os }}
-          path: ${{ matrix.os == 'ios' && 'dist/Yinyue-ios.ipa' || format('dist/{0}.part-*', matrix.archive) }}
+          path: dist/${{ matrix.archive }}.part-*
+          compression-level: 0
+          retention-days: 7
+
+  # Package iOS after desktop bundles so macos and ios never contend for limited macos-15 arm64 slots.
+  bundle_ios:
+    name: ios
+    needs: [bundle]
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: fetch iOS Wav2Lip weights
+        run: deploy/fetch.sh ios --w2l-only
+      - name: package iOS .ipa
+        run: deploy/package-ios.sh --target device --release --no-sign --ipa
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Yinyue-ios
+          path: dist/Yinyue-ios.ipa
           compression-level: 0
           retention-days: 7
 
   release:
-    needs: bundle
+    needs: [bundle, bundle_ios]
     if: startsWith(github.ref, 'refs/tags/') || inputs.version != ''
     runs-on: ubuntu-24.04
     env:
