@@ -13,12 +13,10 @@ export PATH="$HOME/.cargo/bin:$PATH"
 command -v mise >/dev/null 2>&1 && eval "$(mise env -s bash)"
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
 
-./deploy/prereq.sh --build-only --quiet
-
 run_serve() {
   local port="$1"
   cargo build --release -q
-  exec ./target/release/avatar serve "${AVATAR:-assets/fox7.json}" "$port"
+  exec ./target/release/avatar serve "${AVATAR:-assets/fox9.json}" "$port"
 }
 
 CMD="${1:-app}"

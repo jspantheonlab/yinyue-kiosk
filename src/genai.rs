@@ -17,6 +17,9 @@ unsafe extern "C" {
     fn ov_genai_llm_pipeline_free(p: *mut c_void);
     fn ov_genai_llm_pipeline_get_generation_config(p: *const c_void, c: *mut *mut c_void) -> Status;
     fn ov_genai_generation_config_set_max_new_tokens(c: *mut c_void, v: usize) -> Status;
+    fn ov_genai_generation_config_set_temperature(c: *mut c_void, v: f32) -> Status;
+    fn ov_genai_generation_config_set_top_p(c: *mut c_void, v: f32) -> Status;
+    fn ov_genai_generation_config_set_top_k(c: *mut c_void, v: usize) -> Status;
     fn ov_genai_generation_config_free(c: *mut c_void);
     fn ov_genai_llm_pipeline_generate_with_history(p: *mut c_void, h: *const c_void, c: *const c_void, s: *const Streamer, r: *mut *mut c_void) -> Status;
     fn ov_genai_decoded_results_free(r: *mut c_void);
@@ -53,6 +56,9 @@ unsafe extern "C" {
     fn ov_genai_speech_generation_config_set_ref_codec_ids(c: *mut c_void, t: *const c_void) -> Status;
     fn ov_genai_speech_generation_config_get_generation_config(c: *const c_void, g: *mut *mut c_void) -> Status;
     fn ov_genai_speech_generation_config_set_generation_config(c: *mut c_void, g: *const c_void) -> Status;
+    fn ov_genai_speech_generation_config_set_subtalker_temperature(c: *mut c_void, v: f32) -> Status;
+    fn ov_genai_speech_generation_config_set_subtalker_top_p(c: *mut c_void, v: f32) -> Status;
+    fn ov_genai_speech_generation_config_set_subtalker_top_k(c: *mut c_void, v: u32) -> Status;
 
     fn ov_tensor_data(t: *const c_void, data: *mut *mut c_void) -> Status;
     fn ov_tensor_get_size(t: *const c_void, n: *mut usize) -> Status;
@@ -243,6 +249,21 @@ impl CloneVoice {
             if !self.lang.as_bytes().is_empty() {
                 ck(ov_genai_speech_generation_config_set_language(c, self.lang.as_ptr()), "set_language")?;
             }
+            // Tighten sampling slightly from the model's wide default (temp=0.9, top_p=1.0, top_k=50)
+            // so voice-cloned timbre stays faithful and consistent across sentences without end-of-utterance glitches.
+            let mut g = null_mut();
+            ck(ov_genai_speech_generation_config_get_generation_config(c, &mut g), "get generation config")?;
+            let r = [
+                ov_genai_generation_config_set_temperature(g, 0.7),
+                ov_genai_generation_config_set_top_p(g, 0.9),
+                ov_genai_generation_config_set_top_k(g, 30),
+                ov_genai_speech_generation_config_set_generation_config(c, g),
+                ov_genai_speech_generation_config_set_subtalker_temperature(c, 0.7),
+                ov_genai_speech_generation_config_set_subtalker_top_p(c, 0.9),
+                ov_genai_speech_generation_config_set_subtalker_top_k(c, 30),
+            ];
+            ov_genai_generation_config_free(g);
+            r.into_iter().try_for_each(|s| ck(s, "set clone sampling"))?;
         }
         Ok(c)
     }

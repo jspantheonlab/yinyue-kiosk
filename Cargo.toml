@@ -10,9 +10,7 @@ axum = { version = "0.8.9", features = ["ws"] }
 bytes = "1.12.2"
 cpal = "0.18.2"
 env_logger = "0.11.12"
-futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 hound = "3.5.1"
 image = "0.25.10"
 openh264 = "0.9"
@@ -22,12 +20,15 @@ opentelemetry_sdk = { version = "0.33.1", features = ["metrics", "trace", "logs"
 openvino = "0.11.2"
 opus = "0.4"
 rtc = { version = "0.21.2", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["full-runtime", "text-full", "embedded-sans", "aat", "autohint", "tt-hinting", "text-edit", "text-selection", "cpu-boot", "retained-paint", "partial-damage", "uber-shaders", "layer-effects", "metal-backend", "x11", "a11y-tree", "accessibility"] }
 rustfft = "6.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["full"] }
-unicode-segmentation = "1.13.3"
 webrtc = "0.21"
+
+[dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["headless", "png"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 candle-core = { version = "=0.11.0", features = ["metal", "accelerate"] }
@@ -35,9 +36,3 @@ candle-nn = { version = "=0.11.0", features = ["metal"] }
 candle-transformers = { version = "=0.11.0", features = ["metal"] }
 talechime-qwen3-tts = { version = "0.4.1", features = ["metal"] }
 tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
-
-[patch.crates-io]
-# xattr 0.2.3 (via gpui's http client) does not build with current libc on Linux: ENOATTR -> ENODATA
-xattr = { path = "patches/xattr" }
-# gpui 0.2.2 compiles its Windows shaders with fxc.exe at build time; patched to compile them at startup (D3DCompile), so Windows builds cross-compile from Linux
-gpui = { path = "patches/gpui" }

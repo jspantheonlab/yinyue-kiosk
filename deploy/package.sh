@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the 100% pure-Rust 銀月 desktop app bundle (zero Python): dist/Yinyue-<os>/ (+ archive) for linux, windows or macos.
-# Single native binary (GPUI) running all models in-process (Rust Metal GPU + OpenVINO on macOS; OpenVINO GenAI on Linux/Windows).
+# Single native binary (Rune) running all models in-process (Rust Metal GPU + OpenVINO on macOS; OpenVINO GenAI on Linux/Windows).
 # usage: deploy/package.sh linux|windows|macos [--no-archive]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -67,7 +67,7 @@ else
   [ -d models/Qwen3-TTS-0.6B-Base-ov ] && cp -RL models/Qwen3-TTS-0.6B-Base-ov "$DATA/models/"
   [ -d models/whisper-small-int8-ov ] && [ ! -s models/sensevoice-small-int8-ov/openvino_model.xml ] && cp -RL models/whisper-small-int8-ov "$DATA/models/"
 fi
-cp -RL assets/fox7 assets/fox7.json "$DATA/assets/"
+cp -RL assets/fox9 assets/fox9.json "$DATA/assets/"
 cp -L assets/voice/ref.wav assets/voice/ref.txt "$DATA/assets/voice/"
 cp -L assets/knowledge/fanren.md "$DATA/assets/knowledge/"
 
@@ -100,7 +100,7 @@ $DEVICES
 # KNOWLEDGE_FULL=1     send full fanren.md every turn (default: smart section selection)
 # KIOSK=1              full screen (kiosk display)
 # PORT=8090            the web page for phones on the LAN (0 = off)
-# AVATAR=assets/fox7.json
+# AVATAR=assets/fox9.json
 # KNOWLEDGE=assets/knowledge/fanren.md
 EOF
 
@@ -137,15 +137,15 @@ if [ "$OS" = macos ]; then
 </plist>
 EOF
 
-  if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 && [ -f assets/fox7/0001.jpg ]; then
+  if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 && [ -f assets/fox9/0001.jpg ]; then
     ICON_TMP=$(mktemp -d)
     ICONSET="$ICON_TMP/AppIcon.iconset"
     mkdir -p "$ICONSET"
-    W=$(sips -g pixelWidth assets/fox7/0001.jpg 2>/dev/null | awk '/pixelWidth/{print $2}')
-    H=$(sips -g pixelHeight assets/fox7/0001.jpg 2>/dev/null | awk '/pixelHeight/{print $2}')
+    W=$(sips -g pixelWidth assets/fox9/0001.jpg 2>/dev/null | awk '/pixelWidth/{print $2}')
+    H=$(sips -g pixelHeight assets/fox9/0001.jpg 2>/dev/null | awk '/pixelHeight/{print $2}')
     SIDE=$(( W < H ? W : H ))
     OFF_X=$(( (W - SIDE) / 2 ))
-    sips -s format png -c "$SIDE" "$SIDE" --cropOffset 0 "$OFF_X" assets/fox7/0001.jpg --out "$ICON_TMP/base.png" >/dev/null
+    sips -s format png -c "$SIDE" "$SIDE" --cropOffset 0 "$OFF_X" assets/fox9/0001.jpg --out "$ICON_TMP/base.png" >/dev/null
     for sz in 16 32 128 256 512; do
       sips -z "$sz" "$sz" "$ICON_TMP/base.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
       sz2=$((sz * 2))
@@ -177,7 +177,7 @@ EOF
   chmod +x "$OUT/Install-Yinyue.command"
 
 elif [ "$OS" = linux ]; then
-  cp -L assets/fox7/0001.jpg "$OUT/yinyue.jpg"
+  cp -L assets/fox9/0001.jpg "$OUT/yinyue.jpg"
   ICON_FILE=yinyue.jpg
   cat > "$OUT/Yinyue.desktop" <<EOF
 [Desktop Entry]

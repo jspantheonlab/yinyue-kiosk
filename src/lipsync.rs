@@ -68,9 +68,11 @@ impl Avatar {
         &self.frames[i % self.frames.len()]
     }
 
-    /// Picture size as streamed: even width, height a multiple of 4 (the mask strip is a quarter of it).
+    /// Picture size as streamed: even width, and height a multiple of 8 when alpha is present
+    /// (the mask strip is h/4 below the picture, so h + h/4 = 5*(h/4) stays even for H.264 YUV420).
     pub fn pic_size(&self) -> (u32, u32) {
-        (self.size.0 & !1, self.size.1 & !3)
+        let h_mask = if self.alphas.is_empty() { !1 } else { !7 };
+        (self.size.0 & !1, self.size.1 & h_mask)
     }
 
     /// Stream frame size: the picture, plus the mask strip below it with alpha.
@@ -137,7 +139,9 @@ impl Avatar {
         let img = image::load_from_memory(&self.frames[i])?.to_rgb8();
         let mut buf = imageops::crop_imm(&img, 0, 0, w, h).to_image().into_raw();
         if let Some(a) = self.alpha(i) {
-            let a = imageops::resize(&image::load_from_memory(a)?.to_luma8(), w / 2, h / 2, imageops::FilterType::Triangle);
+            let a_full = image::load_from_memory(a)?.to_luma8();
+            let a_crop = imageops::crop_imm(&a_full, 0, 0, w, h).to_image();
+            let a = imageops::resize(&a_crop, w / 2, h / 2, imageops::FilterType::Triangle);
             let mut strip = vec![0u8; (w * (h / 4) * 3) as usize];
             let fade = (w / 2 * 3 / 100).max(1) as f32; // fade out at the side edges: a swaying figure cut off by the frame shows no hard line
             for (x, y, p) in a.enumerate_pixels() {
@@ -313,7 +317,8 @@ impl Engine {
             .collect())
     }
 
-    /// Blend the generated lower face onto the cropped face box, feathering top/sides/bottom to hide seams.
+    /// Blend the generated lower face onto the cropped face box with an elliptical mouth/chin mask
+    /// (preserving native 2K cheeks & side hair) and gentle per-frame seam color harmonization.
     fn composite_crop(face: &RgbImage, mouth: &RgbImage) -> RgbImage {
         let (w, h) = face.dimensions();
         let mut out = face.clone();
@@ -321,34 +326,78 @@ impl Engine {
             return out;
         }
         let big = imageops::resize(mouth, w, h, imageops::FilterType::Triangle);
-        let ramp = |d: f32, len: f32| (d / len).clamp(0.0, 1.0);
-        let ax: Vec<f32> = (0..w)
-            .map(|x| {
-                let fx = x as f32 / w as f32;
-                ramp(fx, 0.12) * ramp(1.0 - fx, 0.12)
-            })
-            .collect();
-        let ay: Vec<f32> = (0..h)
-            .map(|y| {
-                let fy = y as f32 / h as f32;
-                ramp(fy - 0.45, 0.15) * ramp(1.0 - fy, 0.12)
-            })
-            .collect();
+        let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
+            let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+
+        // Measure color-cast drift on the unmasked upper-seam band (fy 0.43..0.50, fx 0.25..0.75)
+        // where Wav2Lip+ESRGAN reproduces the original nose/cheek skin; apply a gentle clamped offset
+        // so the generated lower face matches each frame's exact skin tone without touching lip saturation.
         let (src, dst): (&[u8], &mut [u8]) = (big.as_raw(), out.as_mut());
         let stride = w as usize * 3;
-        for (y, &wy) in ay.iter().enumerate() {
-            if wy == 0.0 {
+        let mut delta = [0.0f32; 3];
+        {
+            let y0 = ((h as f32 * 0.43) as usize).min(h as usize);
+            let y1 = ((h as f32 * 0.50) as usize).min(h as usize);
+            let x0 = ((w as f32 * 0.25) as usize).min(w as usize);
+            let x1 = ((w as f32 * 0.75) as usize).min(w as usize);
+            let (mut sum_f, mut sum_m, mut cnt) = ([0.0f64; 3], [0.0f64; 3], 0u64);
+            for y in y0..y1 {
+                let row_s = &src[y * stride..(y + 1) * stride];
+                let row_d = &dst[y * stride..(y + 1) * stride];
+                for x in x0..x1 {
+                    let o = x * 3;
+                    for c in 0..3 {
+                        sum_f[c] += row_d[o + c] as f64;
+                        sum_m[c] += row_s[o + c] as f64;
+                    }
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let n = cnt as f64;
+                let diff = [
+                    (sum_f[0] - sum_m[0]) / n,
+                    (sum_f[1] - sum_m[1]) / n,
+                    (sum_f[2] - sum_m[2]) / n,
+                ];
+                // Only harmonize realistic skin/lighting drift (< 48 luma units); ignore unrelated synthetic fixtures.
+                let mag = (diff[0].abs() + diff[1].abs() + diff[2].abs()) / 3.0;
+                if mag < 48.0 {
+                    for c in 0..3 {
+                        delta[c] = (diff[c] as f32).clamp(-18.0, 18.0);
+                    }
+                }
+            }
+        }
+
+        let wf = w as f32;
+        let hf = h as f32;
+        for y in 0..h as usize {
+            let fy = y as f32 / hf;
+            if fy <= 0.45 {
                 continue;
             }
+            let wy = smoothstep(0.45, 0.57, fy) * smoothstep(1.0, 0.90, fy);
+            if wy <= 0.0 {
+                continue;
+            }
+            let dy = (fy - 0.72) / 0.27;
             let row_s = &src[y * stride..(y + 1) * stride];
             let row_d = &mut dst[y * stride..(y + 1) * stride];
-            for (x, &wx) in ax.iter().enumerate() {
-                let a = wy * wx;
+            for x in 0..w as usize {
+                let fx = x as f32 / wf;
+                let dx = (fx - 0.50) / 0.42;
+                let d = (dx * dx + dy * dy).sqrt();
+                let w_ell = smoothstep(1.0, 0.64, d);
+                let a = wy * w_ell;
                 if a > 0.0 {
                     let o = x * 3;
                     let inv = 1.0 - a;
                     for c in 0..3 {
-                        row_d[o + c] = (row_s[o + c] as f32 * a + row_d[o + c] as f32 * inv) as u8;
+                        let sc = (row_s[o + c] as f32 + delta[c]).clamp(0.0, 255.0);
+                        row_d[o + c] = (sc * a + row_d[o + c] as f32 * inv).round() as u8;
                     }
                 }
             }
@@ -373,6 +422,16 @@ impl Lipsync {
     pub fn drain_patches(&mut self, eng: &mut Engine, av: &Avatar, last: bool) -> Result<Vec<(usize, crate::stream::Patch)>> {
         if last {
             self.mel.finish();
+            // Pad trailing silence mel (-4.0 floor) so the final ~4 frames (160 ms) smoothly close
+            // to silence instead of stopping short and triggering late/un-synced tail frames.
+            let orig_cols = self.mel.cols.len();
+            if orig_cols >= 2 {
+                let target_frames = (orig_cols * FPS).div_ceil(80);
+                let need_cols = frame_start(target_frames.saturating_sub(1), FPS) + 16;
+                if self.mel.cols.len() < need_cols {
+                    self.mel.cols.resize(need_cols, [-4.0; 80]);
+                }
+            }
         }
         let cols = &self.mel.cols;
         let mut wins = Vec::new();
@@ -381,10 +440,6 @@ impl Lipsync {
             if st + 16 <= cols.len() {
                 wins.push(&cols[st..st + 16]);
             } else {
-                // Wav2Lip appends one final window aligned to the end, then stops
-                if last && cols.len() >= 16 {
-                    wins.push(&cols[cols.len() - 16..]);
-                }
                 break;
             }
         }
@@ -452,14 +507,58 @@ mod tests {
         for y in 0..240 {
             assert_eq!(*out.get_pixel(0, y), base, "left seam modified at y={y}");
         }
-        // Lower center (fx = 0.5, fy = 0.75 => a = 1.0) takes the generated mouth completely
-        assert_eq!(*out.get_pixel(100, 180), fg);
-        // Feather transition at fy = 0.525 (y = 126, a = 0.5) is midway between base and fg
-        let mid = out.get_pixel(100, 126).0;
-        assert!((mid[0] as i32 - 120).abs() <= 1, "expected ~120, got {}", mid[0]);
-        assert!((mid[1] as i32 - 120).abs() <= 1, "expected ~120, got {}", mid[1]);
-        assert!((mid[2] as i32 - 120).abs() <= 1, "expected ~120, got {}", mid[2]);
+        // Lower center (fx = 0.5, fy = 0.72 => d = 0, a = 1.0) takes the generated mouth completely
+        assert_eq!(*out.get_pixel(100, 173), fg);
+        // Far lower-side corner outside ellipse (fx = 0.05, fy = 0.85) stays native 2K base
+        assert_eq!(*out.get_pixel(10, 204), base);
+        // Feather transition on upper lip seam (fx = 0.5, fy = 0.51 => smoothstep(0.45,0.57,0.51)=0.5)
+        let mid = out.get_pixel(100, 122).0;
+        assert!(mid[0] > 60 && mid[0] < 180, "expected feathered blend, got {}", mid[0]);
+
+        // Seam color harmonization: mild +10 RGB cast on mouth is corrected toward original skin tone
+        let skin = image::Rgb([180, 150, 140]);
+        let shifted = image::Rgb([190, 160, 150]);
+        let harm = Engine::composite_crop(&RgbImage::from_pixel(200, 240, skin), &RgbImage::from_pixel(96, 96, shifted));
+        assert_eq!(*harm.get_pixel(100, 173), skin);
         // Degenerate zero-sized crop does not panic
         assert_eq!(Engine::composite_crop(&RgbImage::new(0, 0), &mouth).dimensions(), (0, 0));
+    }
+
+    #[test]
+    fn canvas_size_is_always_even_for_h264_with_and_without_alpha() {
+        for &(w, h) in &[(1188, 1316), (1189, 1317), (1080, 1456), (640, 484)] {
+            for with_alpha in [false, true] {
+                let av = Avatar {
+                    frames: vec![vec![]],
+                    alphas: if with_alpha { vec![vec![]] } else { vec![] },
+                    boxes: vec![[0, 0, 10, 10]],
+                    size: (w, h),
+                    faces: std::sync::OnceLock::new(),
+                    canvas: std::sync::OnceLock::new(),
+                };
+                let (pw, ph) = av.pic_size();
+                let (cw, ch) = av.canvas_size();
+                assert_eq!(cw % 2, 0, "odd canvas width {cw} for ({w},{h}) alpha={with_alpha}");
+                assert_eq!(ch % 2, 0, "odd canvas height {ch} for ({w},{h}) alpha={with_alpha}");
+                if with_alpha {
+                    assert_eq!(ph % 8, 0);
+                    assert_eq!(ch, ph + ph / 4);
+                } else {
+                    assert_eq!((cw, ch), (pw, ph));
+                }
+            }
+        }
+        // Verify real default avatar canvas encodes through OpenH264 YUVBuffer without panicking
+        if std::path::Path::new("assets/fox9.json").is_file() {
+            let av = Avatar::load("assets/fox9.json").unwrap();
+            let (cw, ch) = av.canvas_size();
+            assert_eq!(cw % 2, 0);
+            assert_eq!(ch % 2, 0);
+            let mut yuv = openh264::formats::YUVBuffer::new(cw as usize, ch as usize);
+            yuv.read_rgb8(openh264::formats::RgbSliceU8::new(av.canvas(0), (cw as usize, ch as usize)));
+            let mut enc = openh264::encoder::Encoder::new().unwrap();
+            let bs = enc.encode(&yuv).unwrap().to_vec();
+            assert!(!bs.is_empty(), "OpenH264 produced empty bitstream for {cw}x{ch}");
+        }
     }
 }

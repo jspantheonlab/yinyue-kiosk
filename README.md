@@ -1,6 +1,6 @@
 # Digital human kiosk (100% Rust — Metal GPU + OpenVINO, Zero Python)
 
-Streaming Wav2Lip lip-sync on a half-body idle loop with a native GPUI desktop app and WebRTC (H.264 + Opus) web UI for LAN phones. Runs **100% in-process in a single Rust binary with zero Python runtime or scripts**.
+Streaming Wav2Lip lip-sync on a half-body idle loop with a native [Rune](https://github.com/anomalyco/rune) desktop app and WebRTC (H.264 + Opus) web UI for LAN phones. Runs **100% in-process in a single Rust binary with zero Python runtime or scripts**.
 
 ## Architecture
 - **Lip-sync (`src/lipsync.rs`, `src/mel.rs`, `src/ov.rs`)**: streaming Mel features + Wav2Lip GAN OpenVINO IR + feathered lower-face blend; optional Real-ESRGAN x4 mouth upscaler on Intel GPU/NPU (`SR_MODEL=models/esrgan_x4.xml`).
@@ -12,7 +12,7 @@ Streaming Wav2Lip lip-sync on a half-body idle loop with a native GPUI desktop a
   - **External overrides**: optional `LLM_URL` (OpenAI SSE), `TTS_URL`, and `ASR_URL`.
 - **Smart Knowledge Pack (`assets/knowledge/fanren.md`)**: per-turn section selection (`KNOWLEDGE_FULL=1` for full file, `KNOWLEDGE=` to disable) cuts prompt prefill 3–7×; first spoken clause splits at 6+ chars so speech starts immediately.
 - **Native Desktop App & Single-Click Bundles (`src/native.rs`, `src/bundle.rs`, `src/prereq.rs`, `deploy/package.sh`)**:
-  - Opens the GPUI window immediately with a live startup readiness card and animated avatar while models load in parallel in the background.
+  - Opens the Rune GPU window immediately on a dedicated **Preflight Check** first screen (Hardware, Models & Assets, Connections) that verifies OpenVINO/Metal devices, RAM, audio I/O, local models, web port, and external endpoint reachability before entering the animated Avatar screen (`Pixels` zero-rebuild streaming, built-in CJK IME `TextEdit`, headless UI & offscreen snapshot tests; auto-enters in `KIOSK=1` fullscreen mode).
   - **macOS**: `Yinyue.app` (`Info.plist`, generated `AppIcon.icns`, ad-hoc signed, logs/cache in `~/Library/Application Support/Yinyue`) + one-click `Install-Yinyue.command`.
   - **Linux**: `Yinyue` + `Yinyue.desktop` + `install-desktop.sh`.
   - **Windows**: console-less `Yinyue.exe` + `Install-Shortcut.ps1`.
@@ -20,9 +20,9 @@ Streaming Wav2Lip lip-sync on a half-body idle loop with a native GPUI desktop a
 
 ## Quick Start
 ```bash
-./deploy/prereq.sh --fix       # verify Rust/cmake/OpenVINO and fetch models with curl (Windows: .\deploy\prereq.ps1 -Fix)
-./run.sh check                 # runtime prerequisite & device check (or: ./target/release/avatar check)
-./run.sh                       # build if needed and launch desktop app
+./deploy/fetch.sh linux        # first time only: fetch OpenVINO SDK & models (or macos / windows)
+./run.sh                       # build if needed and launch desktop app (opens on the Preflight Check screen)
+./run.sh check                 # optional CLI prerequisite check for headless / CI
 ./run.sh serve 8080            # web server mode on http://localhost:8080 (shorthand: ./run.sh 8080)
 ```
 
@@ -32,7 +32,7 @@ cargo test --release
 deploy/package.sh macos        # -> dist/Yinyue-macos/Yinyue.app (+ Install-Yinyue.command, .tar.gz)
 deploy/package.sh linux        # -> dist/Yinyue-linux/ (+ Yinyue.desktop, install-desktop.sh, .tar.zst)
 deploy/package.sh windows      # -> dist/Yinyue-windows/ (+ Yinyue.exe, Install-Shortcut.ps1, .zip)
-./target/release/avatar render assets/fox7.json in.wav out.mp4   # offline lip-sync render (needs ffmpeg)
+./target/release/avatar render assets/fox9.json in.wav out.mp4   # offline lip-sync render (needs ffmpeg)
 ```
 
 ## Environment Variables

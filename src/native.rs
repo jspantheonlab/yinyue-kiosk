@@ -1,23 +1,30 @@
-//! Native kiosk window (GPUI, Linux / Windows / macOS): opens immediately (<0.5 s) with a translucent Startup
-//! Readiness Card and animated avatar while voice service and OpenVINO models load in parallel in the background.
+//! Native kiosk window (Rune, Linux / Windows / macOS): opens immediately (<0.4 s) on a dedicated
+//! Preflight Check first screen (Hardware, Models & Assets, Connections) that runs checks live and
+//! loads OpenVINO / Metal models in parallel before entering the animated Avatar screen.
 //! No browser, H.264, Opus or WebRTC on the kiosk screen; the web page keeps serving phones (serve_app on PORT).
 use crate::lipsync::Avatar;
-use crate::prereq::{self, Report, Status};
+use crate::prereq::{self, Category, Check, Report, Status};
 use crate::stream::{self, Patch};
-use crate::textinput::{self, Submit, TextInput};
+use crate::vad::{self, Vad, VadOut};
 use crate::App as Kiosk;
 use anyhow::{Context as _, Result};
 use axum::extract::ws::Message;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use futures_util::StreamExt;
-use gpui::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, size, Application, Bounds, Context, Entity,
-    Focusable, FontWeight, ImageSource, MouseButton, RenderImage, SharedString, Window, WindowBounds, WindowOptions,
-};
 use image::{GrayImage, RgbaImage};
+use rune::{
+    col, el, row, text, text_input, Align, App, AppSpec, BlurPolicy, Color, ColorScheme, Cursor, Cx, El, Pixels,
+    ScrollSpec, TextEdit, TextStyle, Tx, Waker,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Preflight,
+    Avatar,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -33,7 +40,7 @@ impl Step {
     fn label(self) -> &'static str {
         match self {
             Step::Avatar => "Avatar",
-            Step::Voice => "Voice service",
+            Step::Voice => "Voice / TTS",
             Step::Lipsync => "Lip-sync",
             Step::Asr => "Speech recognition",
             Step::Llm => "Language model",
@@ -49,7 +56,36 @@ pub enum StepState {
     Failed(String),
 }
 
-/// Handle passed to the background startup loader to stream progress and deliver the ready App.
+/// Thread-safe event sender that wakes Rune's event loop whenever a background thread posts an event.
+#[derive(Clone)]
+struct EvTx {
+    tx: mpsc::Sender<Ev>,
+    wake: Arc<Mutex<Option<Waker>>>,
+}
+
+impl EvTx {
+    fn channel() -> (Self, mpsc::Receiver<Ev>) {
+        let (tx, rx) = mpsc::channel();
+        (Self { tx, wake: Arc::new(Mutex::new(None)) }, rx)
+    }
+
+    fn attach_waker(&self, w: Waker) {
+        *self.wake.lock().unwrap() = Some(w.clone());
+        w();
+    }
+
+    fn send(&self, ev: Ev) -> bool {
+        if self.tx.send(ev).is_err() {
+            return false;
+        }
+        if let Some(w) = self.wake.lock().unwrap().as_ref() {
+            w();
+        }
+        true
+    }
+}
+
+/// Handle passed to the background startup loader to stream preflight checks, step progress, and the ready App.
 #[derive(Clone)]
 pub struct LoaderHandle {
     tx: EvTx,
@@ -57,40 +93,44 @@ pub struct LoaderHandle {
 }
 
 impl LoaderHandle {
+    pub fn check(&self, check: Check) {
+        let _ = self.tx.send(Ev::Check(check));
+    }
     pub fn report(&self, report: Report) {
-        let _ = self.tx.unbounded_send(Ev::Report(report));
+        let _ = self.tx.send(Ev::Report(report));
     }
     pub fn step(&self, step: Step, state: StepState) {
-        let _ = self.tx.unbounded_send(Ev::Step(step, state));
+        let _ = self.tx.send(Ev::Step(step, state));
     }
     pub fn avatar(&self, av: Arc<Avatar>) {
-        let _ = self.tx.unbounded_send(Ev::Avatar(av));
+        let _ = self.tx.send(Ev::Avatar(av));
     }
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
     pub fn ready(&self, app: Arc<Kiosk>) {
-        let _ = self.tx.unbounded_send(Ev::Ready(app));
+        let _ = self.tx.send(Ev::Ready(app));
     }
     pub fn failed(&self, err: String) {
-        let _ = self.tx.unbounded_send(Ev::Failed(err));
+        let _ = self.tx.send(Ev::Failed(err));
     }
 }
 
 /// Events into the UI thread.
 enum Ev {
-    Frame(Arc<RenderImage>),
+    FrameSize(u32, u32),
     Speaking(bool),
     Server(serde_json::Value),
     Speech(Vec<f32>), // a hands-free utterance, 16 kHz
     Status(&'static str),
+    Check(Check),
     Report(Report),
     Step(Step, StepState),
     Avatar(Arc<Avatar>),
     Ready(Arc<Kiosk>),
     Failed(String),
 }
-type EvTx = futures_channel::mpsc::UnboundedSender<Ev>;
+
 type StartFn = Arc<dyn Fn(Report, String, Option<Arc<Avatar>>, LoaderHandle, tokio::runtime::Handle) + Send + Sync>;
 
 fn default_steps(av: Option<&Avatar>) -> [StepState; 5] {
@@ -106,166 +146,190 @@ fn default_steps(av: Option<&Avatar>) -> [StepState; 5] {
 fn spawn_media(
     av: Arc<Avatar>,
     player: Arc<stream::Player>,
+    pixels: Pixels,
     target_h: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     ev: EvTx,
     queue: Option<Arc<Mutex<Queue>>>,
 ) {
     std::thread::spawn(move || {
-        if let Err(e) = media(&av, &player, &target_h, &stop, &ev, queue) {
+        if let Err(e) = media(&av, &player, &pixels, &target_h, &stop, &ev, queue) {
             crate::log!("native media loop: {e:#}");
         }
     });
 }
 
+fn cjk_fallback_families() -> &'static str {
+    if cfg!(windows) {
+        "Microsoft YaHei UI, Microsoft YaHei, SimHei"
+    } else if cfg!(target_os = "macos") {
+        "PingFang SC, PingFang TC, Hiragino Sans GB"
+    } else {
+        "Noto Sans CJK SC, Noto Sans CJK TC, WenQuanYi Zen Hei, Droid Sans Fallback"
+    }
+}
+
+fn build_app(state: View, kiosk: bool) -> App<View> {
+    let mut spec = AppSpec::without_init("銀月", (540.0, 860.0), view);
+    spec.min_size = Some((360.0, 560.0));
+    spec.setup = Some(|s: &mut View, wake: Waker| {
+        s.ev_tx.attach_waker(wake);
+    });
+    spec.poll = Some(poll);
+
+    let mut app = App::new(spec)
+        .with_state(state)
+        .args(std::iter::empty::<String>())
+        .app_id("yinyue")
+        .color_scheme(ColorScheme::Dark)
+        .blur_policy(BlurPolicy::Auto)
+        .script_fallback(*b"Hani", cjk_fallback_families())
+        .script_fallback(*b"Bopo", cjk_fallback_families());
+    if kiosk {
+        app = app.full_screen(true).keep_awake(true);
+    }
+    app
+}
+
 pub fn run(
-    report: Report,
     avatar_path: String,
-    initial_av: Option<Arc<Avatar>>,
+    web_serving: Arc<AtomicBool>,
     rt: tokio::runtime::Handle,
     start: impl Fn(Report, String, Option<Arc<Avatar>>, LoaderHandle, tokio::runtime::Handle) + Send + Sync + 'static,
 ) -> Result<()> {
-    let (ev_tx, ev_rx) = futures_channel::mpsc::unbounded::<Ev>();
+    let (ev_tx, ev_rx) = EvTx::channel();
     let player = Arc::new(stream::Player::default());
     let speaker = Speaker::start().map_err(|e| crate::log!("native: no speaker ({e:#}), running silent")).ok();
     let mic = Arc::new(MicState::new(ev_tx.clone()));
-    mic.paused.store(true, Ordering::Relaxed); // paused until models finish loading
-    // Upgrade VAD to neural Silero VAD v5 on a background thread so window opening stays instant (<0.4 s).
-    {
-        let mic_vad = mic.clone();
-        let cache_dir = report.devices.cache_dir.clone();
-        std::thread::spawn(move || {
-            let neural = Vad::auto(cache_dir.as_deref());
-            if neural.is_neural() {
-                *mic_vad.vad.lock().unwrap() = neural;
-            }
-        });
-    }
+    mic.paused.store(true, Ordering::Relaxed); // paused until user enters the Avatar screen with models ready
     let mic_stream = start_mic(mic.clone()).map_err(|e| crate::log!("native: no microphone ({e:#})")).ok();
     let target_h = Arc::new(AtomicU32::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let speaker_queue = speaker.as_ref().map(|s| s.queue.clone());
-
-    {
-        let stop = stop.clone();
-        rt.spawn(async move {
-            crate::shutdown_signal().await;
-            stop.store(true, Ordering::SeqCst);
-            std::process::exit(0);
-        });
-    }
-
-    // Start rendering the idle avatar animation right away if the avatar loaded cleanly.
-    let media_started = if let Some(av) = &initial_av {
-        spawn_media(av.clone(), player.clone(), target_h.clone(), stop.clone(), ev_tx.clone(), speaker_queue.clone());
-        true
-    } else {
-        false
-    };
+    let avatar_pixels = Pixels::new();
 
     let loader = LoaderHandle { tx: ev_tx.clone(), stop: stop.clone() };
     let start_fn: StartFn = Arc::new(start);
-    let initial_loading = report.ok();
-    if initial_loading {
-        let (r, p, av, l, h, f) = (report.clone(), avatar_path.clone(), initial_av.clone(), loader.clone(), rt.clone(), start_fn.clone());
-        std::thread::spawn(move || f(r, p, av, l, h));
+    let (prereq_tx, prereq_rx) = tokio::sync::oneshot::channel::<bool>();
+
+    // Run hardware, model, and connection checks immediately off-thread so the Preflight window opens
+    // instantaneously and streams each check result live; when all checks pass, load models in parallel.
+    {
+        let (av_path, loader, rt, start_fn, mic_vad, web_flag) = (
+            avatar_path.clone(),
+            loader.clone(),
+            rt.clone(),
+            start_fn.clone(),
+            mic.clone(),
+            web_serving.clone(),
+        );
+        std::thread::spawn(move || {
+            let report = prereq::run_streaming(
+                &av_path,
+                prereq::Options { web_serving: web_flag.load(Ordering::SeqCst) },
+                |c| loader.check(c.clone()),
+            );
+            report.print();
+            let ok = report.ok();
+            let _ = prereq_tx.send(ok);
+            loader.report(report.clone());
+            if !ok {
+                return;
+            }
+            // Upgrade VAD to neural Silero VAD v5 in parallel while models load.
+            let cache_dir = report.devices.cache_dir.clone();
+            std::thread::spawn(move || {
+                let neural = Vad::auto(cache_dir.as_deref());
+                if neural.is_neural() {
+                    *mic_vad.vad.lock().unwrap() = neural;
+                }
+            });
+            start_fn(report, av_path, None, loader, rt);
+        });
     }
 
     let kiosk = std::env::var("KIOSK").is_ok_and(|v| v == "1");
     let has_mic = mic_stream.is_some();
-    let stop_ui = stop.clone();
-    Application::new().run(move |cx| {
-        textinput::bind_keys(cx);
-        let display = cx.primary_display().map(|d| d.bounds().size).unwrap_or(size(px(1080.), px(1920.)));
-        let h = display.height * 0.9;
-        let bounds = Bounds::centered(None, if kiosk { display } else { size(h * 0.62, h) }, cx);
-        let opts = WindowOptions {
-            window_bounds: Some(if kiosk { WindowBounds::Fullscreen(bounds) } else { WindowBounds::Windowed(bounds) }),
-            titlebar: Some(gpui::TitlebarOptions { title: Some("銀月".into()), ..Default::default() }),
-            app_id: Some("yinyue".into()),
-            ..Default::default()
-        };
-        let mut ev_rx = Some(ev_rx);
-        let (mic, target_h, stop, player, speaker_queue, ev_tx, loader, rt, start_fn, report, avatar_path, initial_av) = (
-            mic.clone(),
-            target_h.clone(),
-            stop_ui.clone(),
-            player.clone(),
-            speaker_queue.clone(),
-            ev_tx.clone(),
-            loader.clone(),
-            rt.clone(),
-            start_fn.clone(),
-            report.clone(),
-            avatar_path.clone(),
-            initial_av.clone(),
-        );
-        let window = cx.open_window(opts, |window, cx| {
-            let input = cx.new(|cx| TextInput::new("…or type a message", cx));
-            cx.new(|cx| {
-                cx.subscribe_in(&input, window, |v: &mut View, _, e: &Submit, _, cx| v.send_text(e.0.clone(), cx)).detach();
-                let mut rx = ev_rx.take().unwrap();
-                cx.spawn_in(window, async move |this, cx| {
-                    while let Some(e) = rx.next().await {
-                        if this.update_in(cx, |v, window, cx| v.on_event(e, window, cx)).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-                let steps = default_steps(initial_av.as_deref());
-                let mut v = View {
-                    frame: None,
-                    msgs: Vec::new(),
-                    bot_open: false,
-                    status: "".into(),
-                    busy: false,
-                    speaking: false,
-                    turn: 0,
-                    input,
-                    send: None,
-                    mic,
-                    has_mic,
-                    target_h,
-                    stop,
-                    player,
-                    speaker_queue,
-                    ev_tx,
-                    loader,
-                    rt,
-                    start_fn,
-                    report,
-                    avatar_path,
-                    avatar: initial_av,
-                    media_started,
-                    steps,
-                    loading: initial_loading,
-                    load_err: None,
-                    show_card: true,
-                    spinner: 0,
-                };
-                v.update_loading_status();
-                if v.loading {
-                    v.start_spinner(window, cx);
-                }
-                v
-            })
+    let mut state = View {
+        screen: Screen::Preflight,
+        kiosk,
+        entered_once: false,
+        checking: true,
+        checks: Vec::new(),
+        category_filter: None,
+        web_serving,
+        avatar_pixels,
+        frame_size: None,
+        msgs: Vec::new(),
+        bot_open: false,
+        status: String::new(),
+        busy: false,
+        speaking: false,
+        turn: 0,
+        input: TextEdit::default(),
+        send: None,
+        mic,
+        has_mic,
+        target_h,
+        stop: stop.clone(),
+        player,
+        speaker_queue,
+        ev_tx,
+        ev_rx,
+        loader,
+        rt: rt.clone(),
+        start_fn,
+        report: None,
+        avatar_path,
+        avatar: None,
+        media_started: false,
+        steps: default_steps(None),
+        loading: false,
+        load_err: None,
+        spinner: 0,
+        last_spin: -1.0,
+    };
+    state.update_loading_status();
+
+    let app = build_app(state, kiosk);
+    let handle = app.handle();
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    {
+        let stop_sig = stop.clone();
+        let shutdown_sig = shutdown.clone();
+        rt.spawn(async move {
+            crate::shutdown_signal().await;
+            stop_sig.store(true, Ordering::SeqCst);
+            handle.quit();
+            shutdown_sig.notify_waiters();
         });
-        match window {
-            Ok(_) => cx.activate(true),
-            Err(e) => {
-                crate::log!("native: cannot open a window: {e:#}");
-                cx.quit();
+    }
+
+    if let Err(e) = app.try_run() {
+        crate::log!("native: cannot open a window: {e}");
+        // Keep serving the web UI when running headless (e.g. a monitor-less kiosk NUC) until signalled.
+        if crate::env("PORT", "8090") != "0" && !stop.load(Ordering::SeqCst) {
+            let prereq_ok = rt.block_on(async {
+                tokio::select! {
+                    res = prereq_rx => res.unwrap_or(false),
+                    _ = shutdown.notified() => false,
+                }
+            });
+            if prereq_ok && !stop.load(Ordering::SeqCst) {
+                crate::log!("native: running headless (web server only)");
+                rt.block_on(shutdown.notified());
+            } else if !stop.load(Ordering::SeqCst) {
+                crate::log!("native: prerequisite checks failed in headless mode");
             }
         }
-        cx.on_window_closed(|cx| cx.quit()).detach();
-    });
+    }
+
     stop.store(true, Ordering::SeqCst);
     drop((speaker, mic_stream)); // the audio streams live as long as the window
     Ok(())
 }
 
-/// Loop frames scaled to the window (BGRA, straight alpha: what gpui's RenderImage takes), plus how to paste a patch.
+/// Loop frames scaled to the window (straight-alpha sRGB RGBA8: what Rune's `Pixels` takes), plus how to paste a patch.
 struct Frames {
     base: Vec<RgbaImage>,
     k: f32,    // picture px -> scaled px
@@ -343,40 +407,40 @@ impl Frames {
                             let rgb = image::load_from_memory(av.jpeg(i))?.to_rgb8();
                             let (rw, rh) = (rgb.width() as usize, rgb.height() as usize);
                             let rgb_raw = rgb.as_raw();
-                            let mut bgra = vec![0u8; (cw * ph * 4) as usize];
+                            let mut rgba_buf = vec![0u8; (cw * ph * 4) as usize];
                             if let Some(a) = alphas_ref.map(|v| &v[i]) {
                                 let (aw, ah) = (a.width() as usize, a.height() as usize);
                                 let a_raw = a.as_raw();
                                 for y in 0..ph as usize {
                                     let ry = y.min(rh - 1) * rw;
                                     let ay = y.min(ah - 1) * aw;
-                                    let drow = &mut bgra[y * cw as usize * 4..(y + 1) * cw as usize * 4];
+                                    let drow = &mut rgba_buf[y * cw as usize * 4..(y + 1) * cw as usize * 4];
                                     for x in 0..cw as usize {
                                         let sx = x + left as usize;
                                         let ro = (ry + sx.min(rw - 1)) * 3;
                                         let d = x * 4;
-                                        drow[d] = rgb_raw[ro + 2];
+                                        drow[d] = rgb_raw[ro];
                                         drow[d + 1] = rgb_raw[ro + 1];
-                                        drow[d + 2] = rgb_raw[ro];
+                                        drow[d + 2] = rgb_raw[ro + 2];
                                         drow[d + 3] = a_raw[ay + sx.min(aw - 1)];
                                     }
                                 }
                             } else {
                                 for y in 0..ph as usize {
                                     let ry = y.min(rh - 1) * rw;
-                                    let drow = &mut bgra[y * cw as usize * 4..(y + 1) * cw as usize * 4];
+                                    let drow = &mut rgba_buf[y * cw as usize * 4..(y + 1) * cw as usize * 4];
                                     for x in 0..cw as usize {
                                         let sx = x + left as usize;
                                         let ro = (ry + sx.min(rw - 1)) * 3;
                                         let d = x * 4;
-                                        drow[d] = rgb_raw[ro + 2];
+                                        drow[d] = rgb_raw[ro];
                                         drow[d + 1] = rgb_raw[ro + 1];
-                                        drow[d + 2] = rgb_raw[ro];
+                                        drow[d + 2] = rgb_raw[ro + 2];
                                         drow[d + 3] = 255;
                                     }
                                 }
                             }
-                            let rgba = RgbaImage::from_raw(cw, ph, bgra).unwrap();
+                            let rgba = RgbaImage::from_raw(cw, ph, rgba_buf).unwrap();
                             *dst = image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle);
                         }
                         Ok(())
@@ -388,68 +452,91 @@ impl Frames {
         Ok(Self { base, k, left, has_alpha: alphas.is_some() })
     }
 
-    fn frame(&self, t: u64, patch: Option<&Patch>) -> RgbaImage {
-        let mut img = self.base[t as usize % self.base.len()].clone();
+    fn write_frame(&self, t: u64, patch: Option<&Patch>, dst: &mut Vec<u8>) -> (u32, u32) {
+        let base = &self.base[t as usize % self.base.len()];
+        let (w, h) = (base.width(), base.height());
+        dst.clear();
+        dst.extend_from_slice(base.as_raw());
         if let Some(p) = patch {
             let px0 = p.x.saturating_sub(self.left);
             let (x0, y0) = ((px0 as f32 * self.k).round() as u32, (p.y as f32 * self.k).round() as u32);
-            let x1 = (((px0 + p.img.width()) as f32 * self.k).round() as u32).min(img.width());
-            let y1 = (((p.y + p.img.height()) as f32 * self.k).round() as u32).min(img.height());
+            let x1 = (((px0 + p.img.width()) as f32 * self.k).round() as u32).min(w);
+            let y1 = (((p.y + p.img.height()) as f32 * self.k).round() as u32).min(h);
             if x1 > x0 && y1 > y0 {
                 let (sw, sh) = (x1 - x0, y1 - y0);
                 let small = image::imageops::resize(&p.img, sw, sh, image::imageops::FilterType::Triangle);
-                let iw = img.width() as usize;
+                let iw = w as usize;
                 let src = small.as_raw();
-                let dst: &mut [u8] = img.as_mut();
                 let (x0, y0, sw, sh) = (x0 as usize, y0 as usize, sw as usize, sh as usize);
                 for y in 0..sh {
                     let srow = &src[y * sw * 3..(y + 1) * sw * 3];
                     let drow = &mut dst[((y0 + y) * iw + x0) * 4..((y0 + y) * iw + x0 + sw) * 4];
                     for x in 0..sw {
                         let (s, d) = (x * 3, x * 4);
-                        // RGB -> BGR; the mouth moves inside the cut-out so keep existing alpha in drow[d + 3]
-                        drow[d] = srow[s + 2];
+                        // Straight RGBA; the mouth moves inside the cut-out so keep existing alpha in drow[d + 3]
+                        drow[d] = srow[s];
                         drow[d + 1] = srow[s + 1];
-                        drow[d + 2] = srow[s];
+                        drow[d + 2] = srow[s + 2];
                     }
                 }
             }
         }
-        img
+        (w, h)
     }
 }
 
-/// Media thread: frame clock -> scaled frame to the UI, audio to the speaker. Video is held back AV_DELAY frames
-/// (default 2 = 80 ms) to match the audio's path through the speaker queue and device buffer.
-fn media(av: &Avatar, player: &stream::Player, target_h: &AtomicU32, stop: &AtomicBool, ev: &EvTx, queue: Option<Arc<Mutex<Queue>>>) -> Result<()> {
+/// Media thread: frame clock -> scaled RGBA frame pushed into Rune's `Pixels` (zero view rebuilds per frame),
+/// audio to the speaker. Video is held back AV_DELAY frames (default 2 = 80 ms) to match the audio's path
+/// through the speaker queue and device buffer.
+fn media(
+    av: &Avatar,
+    player: &stream::Player,
+    pixels: &Pixels,
+    target_h: &AtomicU32,
+    stop: &AtomicBool,
+    ev: &EvTx,
+    queue: Option<Arc<Mutex<Queue>>>,
+) -> Result<()> {
     let h = loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         match target_h.load(Ordering::Relaxed) {
-            0 => std::thread::sleep(std::time::Duration::from_millis(20)),
+            0 => std::thread::sleep(Duration::from_millis(20)),
             h => break h,
         }
     };
     let t = std::time::Instant::now();
     let frames = Frames::new(av, h)?;
+    let (fw, fh) = (frames.base[0].width(), frames.base[0].height());
     crate::log!(
         "native: {} frames scaled to {}x{} in {:.1}s{}",
         frames.base.len(),
-        frames.base[0].width(),
-        frames.base[0].height(),
+        fw,
+        fh,
         t.elapsed().as_secs_f32(),
         if frames.has_alpha { " (cut-out)" } else { "" }
     );
     let delay: usize = crate::env("AV_DELAY", "2").parse().unwrap_or(2);
-    let mut held: VecDeque<RgbaImage> = VecDeque::new();
+    let mut held: VecDeque<(u32, u32, Vec<u8>)> = VecDeque::with_capacity(delay + 2);
+    let mut spare: Vec<Vec<u8>> = Vec::with_capacity(2);
+    let mut sent_size = false;
     let ev1 = ev.clone();
-    stream::clock_loop(player, stop, move |on| drop(ev1.unbounded_send(Ev::Speaking(on))), |t, patch, pcm| {
-        held.push_back(frames.frame(t, patch));
+    stream::clock_loop(player, stop, move |on| { let _ = ev1.send(Ev::Speaking(on)); }, |t, patch, pcm| {
+        let mut buf = spare.pop().unwrap_or_default();
+        let (w, h) = frames.write_frame(t, patch, &mut buf);
+        held.push_back((w, h, buf));
         if held.len() > delay {
-            let img = held.pop_front().unwrap();
-            if ev.unbounded_send(Ev::Frame(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))).is_err() {
-                stop.store(true, Ordering::Relaxed); // window gone
+            let (w, h, buf) = held.pop_front().unwrap();
+            let recycled = pixels.replace(w, h, buf);
+            if !recycled.is_empty() && spare.len() < 2 {
+                spare.push(recycled);
+            }
+            if !sent_size {
+                sent_size = true;
+                if !ev.send(Ev::FrameSize(w, h)) {
+                    stop.store(true, Ordering::Relaxed); // window gone
+                }
             }
         }
         if let Some(q) = &queue {
@@ -537,7 +624,7 @@ impl Speaker {
 struct MicState {
     rec: AtomicBool,
     hands_free: AtomicBool,
-    paused: AtomicBool, // she is thinking, talking, or still loading: hands-free must not fire
+    paused: AtomicBool, // she is thinking, talking, or still on Preflight: hands-free must not fire
     held: Mutex<Vec<f32>>,
     vad: Mutex<Vad>,
     ev: EvTx,
@@ -545,7 +632,14 @@ struct MicState {
 
 impl MicState {
     fn new(ev: EvTx) -> Self {
-        Self { rec: false.into(), hands_free: false.into(), paused: false.into(), held: Mutex::default(), vad: Mutex::new(Vad::default()), ev }
+        Self {
+            rec: false.into(),
+            hands_free: false.into(),
+            paused: false.into(),
+            held: Mutex::default(),
+            vad: Mutex::new(Vad::default()),
+            ev,
+        }
     }
 
     fn block(&self, b: &[f32; vad::BLOCK]) {
@@ -558,9 +652,9 @@ impl MicState {
             return;
         }
         match vad.push(b) {
-            Some(VadOut::Started) => drop(self.ev.unbounded_send(Ev::Status("Listening…"))),
-            Some(VadOut::Speech(s)) => drop(self.ev.unbounded_send(Ev::Speech(s))),
-            Some(VadOut::TooShort) => drop(self.ev.unbounded_send(Ev::Status("Hands-free: listening"))),
+            Some(VadOut::Started) => { let _ = self.ev.send(Ev::Status("Listening…")); }
+            Some(VadOut::Speech(s)) => { let _ = self.ev.send(Ev::Speech(s)); }
+            Some(VadOut::TooShort) => { let _ = self.ev.send(Ev::Status("Hands-free: listening")); }
             None => {}
         }
     }
@@ -570,7 +664,8 @@ fn start_mic(st: Arc<MicState>) -> Result<cpal::Stream> {
     let dev = cpal::default_host().default_input_device().context("no input device")?;
     let cfg = dev.default_input_config()?.config();
     let (rate, ch) = (cfg.sample_rate, cfg.channels as usize);
-    let (mut rs, mut pending, mut mono) = (Resampler::new(rate, 16_000), VecDeque::with_capacity(2048), Vec::with_capacity(4096));
+    let (mut rs, mut pending, mut mono) =
+        (Resampler::new(rate, 16_000), VecDeque::with_capacity(2048), Vec::with_capacity(4096));
     let mut block = [0f32; vad::BLOCK];
     let s = dev.build_input_stream::<f32, _, _>(
         cfg,
@@ -593,17 +688,23 @@ fn start_mic(st: Arc<MicState>) -> Result<cpal::Stream> {
     Ok(s)
 }
 
-use crate::vad::{self, Vad, VadOut};
-
 struct View {
-    frame: Option<Arc<RenderImage>>,
+    screen: Screen,
+    kiosk: bool,
+    entered_once: bool,
+    checking: bool,
+    checks: Vec<Check>,
+    category_filter: Option<Category>,
+    web_serving: Arc<AtomicBool>,
+    avatar_pixels: Pixels,
+    frame_size: Option<(u32, u32)>,
     msgs: Vec<(bool, String)>, // (from the visitor, text)
     bot_open: bool,            // the last bot bubble is still receiving text
-    status: SharedString,
+    status: String,
     busy: bool,
     speaking: bool,
     turn: u16,
-    input: Entity<TextInput>,
+    input: TextEdit,
     send: Option<tokio::sync::mpsc::Sender<Message>>,
     mic: Arc<MicState>,
     has_mic: bool,
@@ -612,26 +713,45 @@ struct View {
     player: Arc<stream::Player>,
     speaker_queue: Option<Arc<Mutex<Queue>>>,
     ev_tx: EvTx,
+    ev_rx: mpsc::Receiver<Ev>,
     loader: LoaderHandle,
     rt: tokio::runtime::Handle,
     start_fn: StartFn,
-    report: Report,
+    report: Option<Report>,
     avatar_path: String,
     avatar: Option<Arc<Avatar>>,
     media_started: bool,
     steps: [StepState; 5],
     loading: bool,
     load_err: Option<String>,
-    show_card: bool,
     spinner: usize,
+    last_spin: f64,
 }
 
 impl View {
     fn is_ready(&self) -> bool {
         self.send.is_some()
     }
+    fn checks_ok(&self) -> bool {
+        self.report.as_ref().is_some_and(Report::ok)
+    }
+    fn checks_failed(&self) -> bool {
+        self.report.as_ref().is_some_and(|r| !r.ok())
+    }
+    fn can_enter(&self) -> bool {
+        !self.checking && self.checks_ok() && self.is_ready() && self.load_err.is_none()
+    }
+    fn steps_done(&self) -> usize {
+        self.steps.iter().filter(|s| matches!(s, StepState::Done(_))).count()
+    }
     fn not_ready_msg(&self) -> &'static str {
-        if self.loading { "Still loading…" } else { "Not ready — check prerequisites" }
+        if self.checking {
+            "Checking prerequisites…"
+        } else if self.loading {
+            "Still loading models…"
+        } else {
+            "Not ready — check prerequisites"
+        }
     }
     fn idle_status(&mut self) {
         self.status = if self.busy {
@@ -647,12 +767,16 @@ impl View {
         if self.is_ready() {
             return;
         }
-        if !self.report.ok() {
-            self.status = "Setup required — check prerequisites above".into();
+        if self.checking {
+            self.status = "Checking hardware, models & connections…".into();
+            return;
+        }
+        if self.checks_failed() {
+            self.status = "Setup required — fix failed checks".into();
             return;
         }
         if self.load_err.is_some() {
-            self.status = "Startup failed — click Retry".into();
+            self.status = "Startup failed — click Re-check".into();
             return;
         }
         let active: Vec<&str> = self
@@ -663,29 +787,33 @@ impl View {
                 _ => None,
             })
             .collect();
-        self.status = if active.is_empty() { "Starting up…".into() } else { active.join(" · ").into() };
-    }
-    fn start_spinner(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
-                let keep = this.update_in(cx, |v, _, cx| {
-                    if !v.loading {
-                        return false;
-                    }
-                    v.spinner = v.spinner.wrapping_add(1);
-                    cx.notify();
-                    true
-                });
-                if !matches!(keep, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
+        self.status = if active.is_empty() { "Starting engines…".into() } else { active.join(" · ") };
     }
     fn sync_pause(&self) {
-        self.mic.paused.store(!self.is_ready() || self.busy || self.speaking, Ordering::Relaxed);
+        self.mic.paused.store(
+            self.screen != Screen::Avatar || !self.is_ready() || self.busy || self.speaking,
+            Ordering::Relaxed,
+        );
+    }
+    fn enter_avatar(&mut self, tx: &mut Tx) {
+        if !self.can_enter() {
+            return;
+        }
+        self.screen = Screen::Avatar;
+        self.entered_once = true;
+        self.sync_pause();
+        self.idle_status();
+        tx.focus("chat-input", false);
+    }
+    fn open_preflight(&mut self, tx: &mut Tx) {
+        self.screen = Screen::Preflight;
+        self.sync_pause();
+        if self.can_enter() {
+            tx.focus("enter-avatar", false);
+        }
+    }
+    fn toggle_category(&mut self, cat: Category) {
+        self.category_filter = if self.category_filter == Some(cat) { None } else { Some(cat) };
     }
     /// A new request: replies tagged with older turns are dropped.
     fn start(&mut self) {
@@ -700,28 +828,41 @@ impl View {
             self.msgs.remove(0);
         }
     }
-    fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+    fn submit_input(&mut self, tx: &mut Tx) {
+        if !self.is_ready() {
+            self.status = self.not_ready_msg().into();
+            return;
+        }
+        let text = self.input.text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.input.replace_text("");
+        self.send_text(text);
+        tx.focus("chat-input", false);
+    }
+    fn send_text(&mut self, text: String) {
         let Some(send) = self.send.clone() else {
             self.status = self.not_ready_msg().into();
-            return cx.notify();
+            return;
         };
         self.start();
         self.add(true, text.clone());
         self.status = "Thinking…".into();
-        let _ = send.try_send(Message::Text(serde_json::json!({"type": "chat", "text": text, "turn": self.turn}).to_string().into()));
-        cx.notify();
+        let _ = send.try_send(Message::Text(
+            serde_json::json!({"type": "chat", "text": text, "turn": self.turn}).to_string().into(),
+        ));
     }
-    fn send_speech(&mut self, pcm: Vec<f32>, cx: &mut Context<Self>) {
+    fn send_speech(&mut self, pcm: Vec<f32>) {
         let Some(send) = self.send.clone() else {
             self.status = self.not_ready_msg().into();
-            return cx.notify();
+            return;
         };
         self.start();
         let mut b = self.turn.to_le_bytes().to_vec();
         b.extend(pcm.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()));
         self.status = "Thinking…".into();
         let _ = send.try_send(Message::Binary(b.into()));
-        cx.notify();
     }
     /// Interrupt her: the server drops the queued speech and the stream returns to the idle loop.
     fn barge_in(&mut self) {
@@ -735,87 +876,102 @@ impl View {
             }
         }
     }
-    fn mic_down(&mut self, cx: &mut Context<Self>) {
+    fn mic_down(&mut self) {
         if !self.is_ready() {
             self.status = self.not_ready_msg().into();
-            return cx.notify();
+            return;
         }
         if !self.has_mic {
             self.status = "Microphone unavailable".into();
-            return cx.notify();
+            return;
         }
         self.barge_in();
         self.mic.held.lock().unwrap().clear();
         self.mic.rec.store(true, Ordering::Relaxed);
         self.status = "Listening… release to send".into();
-        cx.notify();
     }
-    fn mic_up(&mut self, cx: &mut Context<Self>) {
+    fn mic_up(&mut self) {
         if !self.mic.rec.swap(false, Ordering::Relaxed) {
             return;
         }
         let pcm = std::mem::take(&mut *self.mic.held.lock().unwrap());
         if pcm.len() < 16_000 * 3 / 10 {
             self.status = "Too short – hold the button while you speak".into();
-            return cx.notify();
+            return;
         }
-        self.send_speech(pcm, cx);
+        self.send_speech(pcm);
     }
-    fn toggle_hands_free(&mut self, cx: &mut Context<Self>) {
+    fn toggle_hands_free(&mut self) {
         if !self.is_ready() {
             self.status = self.not_ready_msg().into();
-            return cx.notify();
+            return;
         }
         if !self.has_mic {
             self.status = "Microphone unavailable".into();
-            return cx.notify();
+            return;
         }
         let on = !self.mic.hands_free.fetch_xor(true, Ordering::Relaxed);
         self.mic.vad.lock().unwrap().reset();
         self.status = if on { "Hands-free: listening" } else { "" }.into();
-        cx.notify();
     }
-    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading || self.is_ready() {
+    fn recheck(&mut self, tx: &mut Tx) {
+        if self.checking || self.loading {
             return;
         }
-        self.loading = true;
+        let already_ready = self.is_ready();
+        self.checking = true;
+        self.checks.clear();
+        self.report = None;
+        self.last_spin = -1.0;
         self.load_err = None;
-        self.show_card = true;
-        self.steps = default_steps(self.avatar.as_deref());
-        self.status = "Checking prerequisites…".into();
-        self.start_spinner(window, cx);
-        let (avatar_path, existing_av, loader, rt, start_fn) =
-            (self.avatar_path.clone(), self.avatar.clone(), self.loader.clone(), self.rt.clone(), self.start_fn.clone());
+        if !already_ready {
+            self.steps = default_steps(self.avatar.as_deref());
+        }
+        self.update_loading_status();
+        tx.wake_after(Duration::from_millis(120));
+        let (avatar_path, existing_av, loader, rt, start_fn, web_serving) = (
+            self.avatar_path.clone(),
+            self.avatar.clone(),
+            self.loader.clone(),
+            self.rt.clone(),
+            self.start_fn.clone(),
+            self.web_serving.clone(),
+        );
         std::thread::spawn(move || {
-            let report = prereq::run(&avatar_path);
+            let report = prereq::run_streaming(
+                &avatar_path,
+                prereq::Options { web_serving: web_serving.load(Ordering::SeqCst) },
+                |c| loader.check(c.clone()),
+            );
             report.print();
+            let ok = report.ok();
             loader.report(report.clone());
-            if !report.ok() {
+            if !ok || already_ready {
                 return;
             }
             start_fn(report, avatar_path, existing_av, loader, rt);
         });
-        cx.notify();
     }
 
-    fn on_event(&mut self, e: Ev, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_event(&mut self, e: Ev, tx: &mut Tx) {
         match e {
-            Ev::Frame(f) => {
-                if let Some(old) = self.frame.replace(f) {
-                    let _ = window.drop_image(old); // free its texture: a new frame every 40 ms
-                }
+            Ev::FrameSize(w, h) => {
+                self.frame_size = Some((w, h));
             }
             Ev::Speaking(on) => {
                 self.speaking = on;
                 self.sync_pause();
                 if self.is_ready() {
-                    if on { self.status = "Speaking…".into() } else { self.idle_status() }
+                    if on {
+                        self.status = "Speaking…".into();
+                    } else {
+                        self.idle_status();
+                    }
                 }
             }
             Ev::Speech(pcm) => {
-                if self.is_ready() && !self.busy && !self.speaking {
-                    self.send_speech(pcm, cx)
+                if self.screen == Screen::Avatar && self.is_ready() && !self.busy && !self.speaking {
+                    self.send_speech(pcm);
                 }
             }
             Ev::Status(s) => {
@@ -823,12 +979,20 @@ impl View {
                     self.status = s.into();
                 }
             }
+            Ev::Check(check) => {
+                self.checks.push(check);
+            }
             Ev::Report(report) => {
                 let ok = report.ok();
-                self.report = report;
+                self.checking = false;
+                self.checks = report.checks.clone();
+                self.report = Some(report);
                 if !ok {
                     self.loading = false;
-                    self.show_card = true;
+                } else if !self.is_ready() {
+                    self.loading = true;
+                } else if self.screen == Screen::Preflight {
+                    tx.focus("enter-avatar", false);
                 }
                 self.update_loading_status();
             }
@@ -839,7 +1003,15 @@ impl View {
             Ev::Avatar(av) => {
                 if !self.media_started {
                     self.media_started = true;
-                    spawn_media(av.clone(), self.player.clone(), self.target_h.clone(), self.stop.clone(), self.ev_tx.clone(), self.speaker_queue.clone());
+                    spawn_media(
+                        av.clone(),
+                        self.player.clone(),
+                        self.avatar_pixels.clone(),
+                        self.target_h.clone(),
+                        self.stop.clone(),
+                        self.ev_tx.clone(),
+                        self.speaker_queue.clone(),
+                    );
                 }
                 self.avatar = Some(av);
             }
@@ -852,22 +1024,24 @@ impl View {
                 self.rt.spawn(async move {
                     while let Some(m) = out_rx.recv().await {
                         if let Message::Text(t) = m {
-                            let _ = ev.unbounded_send(Ev::Server(serde_json::from_str(&t).unwrap_or_default()));
+                            let _ = ev.send(Ev::Server(serde_json::from_str(&t).unwrap_or_default()));
                         }
                     }
                 });
                 self.send = Some(in_tx);
                 self.loading = false;
                 self.load_err = None;
-                self.show_card = false;
                 self.sync_pause();
                 self.idle_status();
-                window.focus(&self.input.read(cx).focus_handle(cx));
+                if self.kiosk && !self.entered_once && self.checks_ok() {
+                    self.enter_avatar(tx);
+                } else if self.screen == Screen::Preflight {
+                    tx.focus("enter-avatar", false);
+                }
             }
             Ev::Failed(err) => {
                 self.loading = false;
                 self.load_err = Some(err);
-                self.show_card = true;
                 self.update_loading_status();
             }
             Ev::Server(m) => {
@@ -891,400 +1065,1070 @@ impl View {
                         self.bot_open = false;
                         self.sync_pause();
                         if t == Some("error") {
-                            self.status = format!("Error: {text}").into()
+                            self.status = format!("Error: {text}");
                         } else if !self.speaking {
-                            self.idle_status()
+                            self.idle_status();
                         }
                     }
                 }
             }
         }
-        cx.notify();
-    }
-
-    fn readiness_card(&self, u: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let ready = self.is_ready();
-        let failed = !self.report.ok() || self.load_err.is_some();
-        let title = if !self.report.ok() {
-            "銀月 · Setup Required"
-        } else if self.load_err.is_some() {
-            "銀月 · Startup Failed"
-        } else if ready {
-            "銀月 · System Readiness"
-        } else {
-            "銀月 · Starting Up…"
-        };
-        let spin = SPIN[self.spinner % SPIN.len()];
-
-        let show_steps = self.report.ok() && (!ready || self.load_err.is_some());
-        let steps_section = show_steps.then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4. * u))
-                .child(div().text_size(px(11. * u)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("LOADING"))
-                .children(Step::ALL.into_iter().map(|step| {
-                    let (icon, color, detail): (&str, u32, String) = match &self.steps[step as usize] {
-                        StepState::Pending => ("○", MUTED, "Waiting…".into()),
-                        StepState::Running(msg) => (spin, ACCENT, msg.clone()),
-                        StepState::Done(msg) => ("✓", OK, msg.clone()),
-                        StepState::Failed(msg) => ("✗", FAIL, msg.clone()),
-                    };
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(8. * u))
-                        .text_size(px(13. * u))
-                        .child(div().w(px(16. * u)).flex_none().text_color(rgb(color)).child(icon))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).flex_none().child(step.label()))
-                        .child(div().flex_1().text_color(rgb(0xb4b8c4)).child(detail))
-                }))
-        });
-
-        let checks_section = div()
-            .flex()
-            .flex_col()
-            .gap(px(4. * u))
-            .child(div().text_size(px(11. * u)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child("PREREQUISITES"))
-            .children(self.report.checks.iter().map(|c| {
-                let (icon, color) = match c.status {
-                    Status::Ok => ("✓", OK),
-                    Status::Warn => ("⚠", WARN),
-                    Status::Fail => ("✗", FAIL),
-                };
-                let hint_color = if c.status == Status::Fail { 0xff9494 } else { WARN };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2. * u))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(8. * u))
-                            .text_size(px(13. * u))
-                            .child(div().w(px(16. * u)).flex_none().text_color(rgb(color)).child(icon))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).flex_none().child(c.name))
-                            .child(div().flex_1().text_color(rgb(0xb4b8c4)).child(c.detail.clone())),
-                    )
-                    .children(c.hint.as_ref().filter(|_| c.status != Status::Ok).map(|h| {
-                        div().pl(px(24. * u)).text_size(px(12. * u)).text_color(rgb(hint_color)).child(h.clone())
-                    }))
-            }));
-
-        let err_banner = self.load_err.as_ref().map(|e| {
-            div()
-                .p(px(10. * u))
-                .rounded(px(8. * u))
-                .bg(rgba(0xe5484d26))
-                .border_1()
-                .border_color(rgb(FAIL))
-                .text_size(px(13. * u))
-                .text_color(rgb(0xffb4b4))
-                .child(e.clone())
-        });
-
-        let footer = ((failed && !self.loading) || ready).then(|| {
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8. * u))
-                .pt(px(4. * u))
-                .children((failed && !self.loading).then(|| {
-                    div()
-                        .id("retry")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(38. * u))
-                        .px(px(18. * u))
-                        .rounded(px(8. * u))
-                        .bg(rgb(ACCENT))
-                        .text_size(px(14. * u))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|v, _, window, cx| v.retry(window, cx)))
-                        .child("Retry")
-                }))
-                .children(ready.then(|| {
-                    div()
-                        .id("dismiss-card")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(38. * u))
-                        .px(px(16. * u))
-                        .rounded(px(8. * u))
-                        .bg(rgb(PANEL))
-                        .border_1()
-                        .border_color(rgb(0x3a3f4d))
-                        .text_size(px(14. * u))
-                        .text_color(rgb(0xe8e8ea))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.show_card = false;
-                            cx.notify();
-                        }))
-                        .child("Dismiss")
-                }))
-        });
-
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(16. * u))
-            .bg(rgba(0x0e0f1299))
-            .child(
-                div()
-                    .w(relative_w(0.92))
-                    .max_w(px(520. * u))
-                    .max_h(relative_w(0.92))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10. * u))
-                    .p(px(16. * u))
-                    .rounded(px(14. * u))
-                    .bg(rgba(0x181a20eb))
-                    .border_1()
-                    .border_color(rgb(0x2e3340))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(16. * u)).font_weight(FontWeight::SEMIBOLD).child(title))
-                            .children(ready.then(|| {
-                                div()
-                                    .id("close-card")
-                                    .px(px(6. * u))
-                                    .text_size(px(15. * u))
-                                    .text_color(rgb(MUTED))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.show_card = false;
-                                        cx.notify();
-                                    }))
-                                    .child("✕")
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("readiness-body")
-                            .flex_1()
-                            .min_h(px(0.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10. * u))
-                            .children(steps_section)
-                            .child(checks_section)
-                            .children(err_banner),
-                    )
-                    .children(footer),
-            )
     }
 }
 
+fn poll(s: &mut View, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    while let Ok(ev) = s.ev_rx.try_recv() {
+        s.on_event(ev, tx);
+        changed = true;
+    }
+    if s.checking || s.loading {
+        if s.last_spin < 0.0 {
+            s.last_spin = now;
+        } else if now - s.last_spin >= 0.12 {
+            s.spinner = s.spinner.wrapping_add(1);
+            s.last_spin = now;
+            changed = true;
+        }
+        tx.wake_after(Duration::from_millis(120));
+    }
+    changed
+}
+
 const BG: u32 = 0x0e0f12;
+const SURFACE: u32 = 0x151820;
 const PANEL: u32 = 0x181a20;
+const BORDER: u32 = 0x282d3a;
 const ACCENT: u32 = 0x4f8cff;
 const REC: u32 = 0xe5484d;
 const OK: u32 = 0x3dd68c;
 const WARN: u32 = 0xf5a623;
 const FAIL: u32 = 0xe5484d;
+const TEXT: u32 = 0xe8e8ea;
+const TEXT_SUB: u32 = 0xb4b8c4;
 const MUTED: u32 = 0x8a8d96;
-const DISABLED: u32 = 0x2c303a;
+const DISABLED: u32 = 0x262a33;
 
-impl Render for View {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.target_h.load(Ordering::Relaxed) == 0 {
-            // the avatar fills most of the window height: scale the loop frames to that, in device pixels
-            let h = (window.viewport_size().height * window.scale_factor()).to_f64() as u32; // at most this tall: GPU downscaling a little is fine
-            self.target_h.store(h.max(256), Ordering::Relaxed);
-        }
-        // sizes are for a ~600 px wide window; a portrait kiosk screen (1080 px) scales everything up to match
-        let u = (window.viewport_size().width.to_f64() as f32 / 600.).clamp(1.0, 2.0);
-        let font = if cfg!(windows) {
-            "Microsoft YaHei UI"
-        } else if cfg!(target_os = "macos") {
-            "PingFang SC"
-        } else {
-            "Noto Sans CJK SC"
-        };
-        let ready = self.is_ready();
-        let rec = self.mic.rec.load(Ordering::Relaxed);
-        let hf = self.mic.hands_free.load(Ordering::Relaxed);
-        let card_visible = self.show_card || !self.report.ok() || self.load_err.is_some();
-        let warns = self.report.warnings();
-        let button = |id: &'static str, label: &'static str, bg: u32| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(56. * u))
-                .px(px(18. * u))
-                .rounded(px(10. * u))
-                .bg(rgb(bg))
-                .text_color(rgb(if ready { 0xffffff } else { MUTED }))
-                .cursor_pointer()
-                .child(label)
-        };
-        let stage = div()
-            .flex_1()
-            .min_h(px(0.))
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .justify_center()
-            .items_end()
-            .bg(linear_gradient(180., linear_color_stop(rgb(0x2b3550), 0.), linear_color_stop(rgb(0x12151d), 1.)))
-            .child(match &self.frame {
-                Some(f) => {
-                    // contain, standing on the panel: fill the height unless that would be wider than the window
-                    let sz = f.size(0);
-                    let (vw, vh) = (window.viewport_size().width.to_f64() as f32, window.viewport_size().height.to_f64() as f32 - 190. * u);
-                    let i = img(ImageSource::Render(f.clone()));
-                    let ar = u32::from(sz.width) as f32 / u32::from(sz.height) as f32;
-                    let (w, h) = if vw / vh.max(1.) > ar { (vh * ar, vh) } else { (vw, vw / ar) };
-                    i.w(px(w)).h(px(h)).flex_none().into_any_element()
-                }
-                None => div().size_full().into_any_element(),
-            })
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6. * u))
-                    .p(px(12. * u))
-                    .children(self.msgs.iter().rev().take(4).rev().map(|(user, t)| {
-                        let b = div().max_w(relative_w(0.85)).px(px(12. * u)).py(px(8. * u)).rounded(px(12. * u)).child(t.clone());
-                        let row = div().flex().w_full();
-                        if *user {
-                            row.justify_end().child(b.bg(rgba(0x4f8cffe6)).text_color(rgb(0xffffff)))
-                        } else {
-                            row.justify_start().child(b.bg(rgba(0x181a20d9)))
-                        }
-                    })),
-            )
-            .children(card_visible.then(|| self.readiness_card(u, cx)));
+fn ts(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight)
+}
 
-        let status_bar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8. * u))
-            .px(px(16. * u))
-            .pt(px(6. * u))
-            .min_h(px(22. * u))
-            .text_size(px(14. * u))
-            .child(div().flex_1().truncate().text_color(rgb(MUTED)).child(self.status.clone()))
-            .children((ready && warns > 0).then(|| {
-                let label = if warns == 1 { "⚠ 1 warning".to_string() } else { format!("⚠ {warns} warnings") };
-                div()
-                    .id("warn-pill")
-                    .px(px(8. * u))
-                    .py(px(2. * u))
-                    .rounded(px(999. * u))
-                    .bg(rgba(0xf5a62326))
-                    .border_1()
-                    .border_color(rgb(WARN))
-                    .text_size(px(12. * u))
-                    .text_color(rgb(WARN))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.show_card = !v.show_card;
-                        cx.notify();
-                    }))
-                    .child(label)
-            }));
-
-        let send_bg = if ready { ACCENT } else { DISABLED };
-        let mic_bg = if !ready { DISABLED } else if rec { REC } else { ACCENT };
-        let hf_bg = if !ready { DISABLED } else if hf { REC } else { PANEL };
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(0xe8e8ea))
-            .font_family(font)
-            .text_size(px(18. * u))
-            .child(stage)
-            .child(status_bar)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8. * u))
-                    .p(px(12. * u))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8. * u))
-                            .child(div().flex_1().h(px(52. * u)).px(px(14. * u)).rounded(px(10. * u)).border_1().border_color(rgb(0x333333)).bg(rgb(PANEL)).child(self.input.clone()))
-                            .child(button("send", "Send", send_bg).on_click(cx.listener(|v, _, window, cx| {
-                                if !v.is_ready() {
-                                    v.status = v.not_ready_msg().into();
-                                    return cx.notify();
-                                }
-                                v.input.update(cx, |i, cx| i.submit(window, cx));
-                            }))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8. * u))
-                            .child(
-                                button("mic", "Hold to talk", mic_bg)
-                                    .flex_1()
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|v, _, _, cx| v.mic_down(cx)))
-                                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| v.mic_up(cx)))
-                                    .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, cx| v.mic_up(cx))),
-                            )
-                            .child(
-                                button("hf", "Hands-free", hf_bg)
-                                    .border_1()
-                                    .border_color(rgb(if ready && hf { REC } else { 0x333333 }))
-                                    .on_click(cx.listener(|v, _, _, cx| v.toggle_hands_free(cx))),
-                            ),
-                    ),
-            )
+fn cat_key(cat: Category) -> &'static str {
+    match cat {
+        Category::Hardware => "cat-hardware",
+        Category::Models => "cat-models",
+        Category::Connections => "cat-connections",
     }
 }
 
-fn relative_w(f: f32) -> gpui::DefiniteLength {
-    gpui::relative(f)
+fn preflight_screen(s: &View, u: f32) -> El {
+    const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let spin = SPIN[s.spinner % SPIN.len()];
+    let ready = s.is_ready();
+    let checks_ok = s.checks_ok();
+    let failed = s.checks_failed() || s.load_err.is_some();
+    let fails = s.report.as_ref().map_or(0, Report::failures);
+    let warns = s.report.as_ref().map_or(0, Report::warnings);
+    let done_steps = s.steps_done();
+    let can_enter = s.can_enter();
+
+    // Header badge
+    let (badge_text, badge_fg, badge_bg, badge_border) = if s.checking {
+        (format!("{spin} Checking…"), Color::srgb(ACCENT), Color::srgba(0x4f8cff24), Color::srgb(ACCENT))
+    } else if failed {
+        let lbl = if fails > 0 { format!("✗ {fails} failed") } else { "✗ Load failed".into() };
+        (lbl, Color::srgb(FAIL), Color::srgba(0xe5484d26), Color::srgb(FAIL))
+    } else if s.loading || !ready {
+        (format!("{spin} Loading {done_steps}/5"), Color::srgb(ACCENT), Color::srgba(0x4f8cff24), Color::srgb(ACCENT))
+    } else if warns > 0 {
+        let lbl = if warns == 1 { "⚠ Ready · 1 warn".into() } else { format!("⚠ Ready · {warns} warns") };
+        (lbl, Color::srgb(WARN), Color::srgba(0xf5a62324), Color::srgb(WARN))
+    } else {
+        ("✓ Ready".into(), Color::srgb(OK), Color::srgba(0x3dd68c24), Color::srgb(OK))
+    };
+
+    let header = row()
+        .key("preflight-header")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0 * u)
+        .px(18.0 * u)
+        .py(14.0 * u)
+        .fill(Color::srgb(0x12141a))
+        .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0 * u)
+                .child(text("銀月 · Preflight Check").font(ts(18.0 * u, 650.0)).color(Color::srgb(TEXT)))
+                .child(
+                    text("Verify hardware, models & connections before entering avatar")
+                        .font(ts(12.0 * u, 400.0))
+                        .color(Color::srgb(MUTED))
+                        .wrap(),
+                ),
+        )
+        .child(
+            el().key("preflight-badge")
+                .px(10.0 * u)
+                .py(5.0 * u)
+                .radius(999.0)
+                .fill(badge_bg)
+                .border(1.0, badge_border)
+                .child(text(badge_text).font(ts(12.0 * u, 600.0)).color(badge_fg)),
+        );
+
+    // 3 Category summary tiles (clickable to filter)
+    let summary_row = row()
+        .key("preflight-summary")
+        .w_full()
+        .gap(8.0 * u)
+        .px(16.0 * u)
+        .pt(12.0 * u)
+        .children(Category::ALL.into_iter().map(|cat| {
+            let (ok, warn, fail) = prereq::category_counts(&s.checks, cat);
+            let total = ok + warn + fail;
+            let active = s.category_filter == Some(cat);
+            let (icon, accent, sub): (&str, u32, String) = if total == 0 && s.checking {
+                (spin, ACCENT, "Checking…".into())
+            } else if fail > 0 {
+                ("✗", FAIL, format!("{fail} fail · {ok} ok"))
+            } else if warn > 0 {
+                ("⚠", WARN, format!("{ok} ok · {warn} warn"))
+            } else if total > 0 {
+                ("✓", OK, format!("{ok}/{total} ok"))
+            } else {
+                ("○", MUTED, "Pending".into())
+            };
+            let tile_bg = if active { Color::srgb(0x1d2333) } else { Color::srgb(SURFACE) };
+            let tile_border = if active {
+                Color::srgb(ACCENT)
+            } else if fail > 0 {
+                Color::srgba(0xe5484d88)
+            } else {
+                Color::srgb(BORDER)
+            };
+            el().key(cat_key(cat))
+                .role("button")
+                .label(format!("Filter {}", cat.label()))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(10.0 * u)
+                .py(9.0 * u)
+                .radius(10.0 * u)
+                .fill(tile_bg)
+                .hover_fill(tile_bg.brightness(1.12))
+                .press_fill(tile_bg.brightness(0.94))
+                .border(1.0, tile_border)
+                .on_press(move |v: &mut View| v.toggle_category(cat))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(3.0 * u)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(6.0 * u)
+                                .child(text(icon).font(ts(13.0 * u, 600.0)).color(Color::srgb(accent)))
+                                .child(text(cat.short_label()).font(ts(13.0 * u, 600.0)).color(Color::srgb(TEXT)).truncate()),
+                        )
+                        .child(text(sub).font(ts(11.5 * u, 450.0)).color(Color::srgb(if fail > 0 { 0xff9494 } else if warn > 0 { WARN } else { MUTED })).truncate()),
+                )
+        }));
+
+    // Category cards inside scrollable body
+    let visible_cats: Vec<Category> = match s.category_filter {
+        Some(cat) => vec![cat],
+        None => Category::ALL.to_vec(),
+    };
+
+    let category_cards = visible_cats.into_iter().map(|cat| {
+        let items: Vec<&Check> = s.checks.iter().filter(|c| c.category == cat).collect();
+        let (ok, warn, fail) = prereq::category_counts(&s.checks, cat);
+        let (sec_status, sec_color) = if items.is_empty() && s.checking {
+            (format!("{spin} Checking…"), ACCENT)
+        } else if fail > 0 {
+            (format!("{fail} failed"), FAIL)
+        } else if warn > 0 {
+            (format!("{ok} ok · {warn} warn"), WARN)
+        } else if !items.is_empty() {
+            ("All passed".into(), OK)
+        } else {
+            ("Waiting…".into(), MUTED)
+        };
+        let card_border = if fail > 0 { Color::srgba(0xe5484d88) } else { Color::srgb(BORDER) };
+
+        let rows: Vec<El> = if items.is_empty() {
+            vec![row()
+                .w_full()
+                .center_y()
+                .gap(8.0 * u)
+                .child(text(if s.checking { spin } else { "○" }).w(16.0 * u).font(ts(13.0 * u, 400.0)).color(Color::srgb(if s.checking { ACCENT } else { MUTED })))
+                .child(text(if s.checking { "Running diagnostics…" } else { "No checks reported" }).font(ts(12.5 * u, 400.0)).color(Color::srgb(MUTED)))]
+        } else {
+            items
+                .into_iter()
+                .map(|c| {
+                    let (icon, color) = match c.status {
+                        Status::Ok => ("✓", OK),
+                        Status::Warn => ("⚠", WARN),
+                        Status::Fail => ("✗", FAIL),
+                    };
+                    let hint_color = if c.status == Status::Fail { 0xff9494 } else { WARN };
+                    col()
+                        .w_full()
+                        .gap(2.0 * u)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_start()
+                                .gap(8.0 * u)
+                                .child(text(icon).w(16.0 * u).font(ts(13.0 * u, 600.0)).color(Color::srgb(color)))
+                                .child(text(c.name).w(116.0 * u).font(ts(12.5 * u, 600.0)).color(Color::srgb(TEXT)))
+                                .child(text(c.detail.as_str()).font(ts(12.5 * u, 400.0)).color(Color::srgb(TEXT_SUB)).grow(1.0).min_w(0.0).wrap()),
+                        )
+                        .children(c.hint.as_ref().filter(|_| c.status != Status::Ok).map(|h| {
+                            text(h.as_str())
+                                .pl(24.0 * u)
+                                .w_full()
+                                .font(ts(11.5 * u, 400.0))
+                                .color(Color::srgb(hint_color))
+                                .wrap()
+                        }))
+                })
+                .collect()
+        };
+
+        col()
+            .key(format!("section-{}", cat_key(cat)))
+            .w_full()
+            .gap(7.0 * u)
+            .padding(12.0 * u)
+            .radius(12.0 * u)
+            .fill(Color::srgb(SURFACE))
+            .border(1.0, card_border)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(text(cat.label().to_uppercase()).font(ts(11.0 * u, 650.0)).color(Color::srgb(MUTED)))
+                    .child(text(sec_status).font(ts(11.5 * u, 600.0)).color(Color::srgb(sec_color))),
+            )
+            .children(rows)
+    });
+
+    // Engine startup card: expanded at the top while models are loading or on error;
+    // compact green summary card at the bottom once all 5/5 engines are ready.
+    let show_engine = (checks_ok || s.load_err.is_some()) && s.category_filter.is_none();
+    let engine_top = show_engine && (!ready || s.load_err.is_some());
+    let make_engine_card = || {
+        let frac = if ready {
+            1.0
+        } else {
+            (done_steps as f32 / Step::ALL.len() as f32).max(if s.loading { 0.08 } else { 0.0 })
+        };
+        let bar_color = if s.load_err.is_some() {
+            FAIL
+        } else if ready {
+            OK
+        } else {
+            ACCENT
+        };
+        let (eng_status, eng_color) = if s.load_err.is_some() {
+            ("Failed".into(), FAIL)
+        } else if ready {
+            ("5/5 ready".into(), OK)
+        } else {
+            (format!("{done_steps}/5 ready"), ACCENT)
+        };
+        let mut card = col()
+            .key("section-engine")
+            .w_full()
+            .gap(7.0 * u)
+            .padding(12.0 * u)
+            .radius(12.0 * u)
+            .fill(Color::srgb(SURFACE))
+            .border(1.0, if s.load_err.is_some() { Color::srgb(FAIL) } else { Color::srgb(BORDER) })
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(text("ENGINE STARTUP").font(ts(11.0 * u, 650.0)).color(Color::srgb(MUTED)))
+                    .child(text(eng_status).font(ts(11.5 * u, 600.0)).color(Color::srgb(eng_color))),
+            )
+            .child(
+                el().w_full()
+                    .h(5.0 * u)
+                    .radius(999.0)
+                    .fill(Color::srgb(0x232732))
+                    .clip_rounded(999.0)
+                    .children((frac > 0.0).then(|| el().w_frac(frac).h_full().radius(999.0).fill(Color::srgb(bar_color)))),
+            );
+        if ready && s.load_err.is_none() {
+            card = card.child(
+                text("✓ Avatar  ·  ✓ Voice / TTS  ·  ✓ Lip-sync  ·  ✓ ASR  ·  ✓ LLM")
+                    .w_full()
+                    .font(ts(12.0 * u, 450.0))
+                    .color(Color::srgb(TEXT_SUB))
+                    .wrap(),
+            );
+        } else {
+            card = card.children(Step::ALL.into_iter().map(|step| {
+                let (icon, color, detail): (&str, u32, String) = match &s.steps[step as usize] {
+                    StepState::Pending => ("○", MUTED, "Waiting…".into()),
+                    StepState::Running(msg) => (spin, ACCENT, msg.clone()),
+                    StepState::Done(msg) => ("✓", OK, msg.clone()),
+                    StepState::Failed(msg) => ("✗", FAIL, msg.clone()),
+                };
+                row()
+                    .w_full()
+                    .items_start()
+                    .gap(8.0 * u)
+                    .child(text(icon).w(16.0 * u).font(ts(13.0 * u, 600.0)).color(Color::srgb(color)))
+                    .child(text(step.label()).w(116.0 * u).font(ts(12.5 * u, 600.0)).color(Color::srgb(TEXT)))
+                    .child(text(detail).font(ts(12.5 * u, 400.0)).color(Color::srgb(TEXT_SUB)).grow(1.0).min_w(0.0).wrap())
+            }));
+        }
+        card
+    };
+
+    let err_banner = s.load_err.as_ref().map(|e| {
+        el().key("preflight-error")
+            .w_full()
+            .padding(12.0 * u)
+            .radius(10.0 * u)
+            .fill(Color::srgba(0xe5484d26))
+            .border(1.0, Color::srgb(FAIL))
+            .child(text(e.as_str()).w_full().font(ts(12.5 * u, 400.0)).color(Color::srgb(0xffb4b4)).wrap())
+    });
+
+    let body = col()
+        .key("preflight-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .shrink()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .px(16.0 * u)
+        .py(12.0 * u)
+        .gap(10.0 * u)
+        .children(engine_top.then(&make_engine_card))
+        .children(err_banner)
+        .children(category_cards)
+        .children((show_engine && !engine_top).then(&make_engine_card));
+
+    // Footer action bar: Re-check + Enter Avatar
+    let recheck_enabled = !s.checking && !s.loading;
+    let recheck_primary = recheck_enabled && failed;
+    let recheck_bg = if !recheck_enabled {
+        Color::srgb(DISABLED)
+    } else if recheck_primary {
+        Color::srgb(ACCENT)
+    } else {
+        Color::srgb(PANEL)
+    };
+    let recheck_fg = if !recheck_enabled {
+        Color::srgb(MUTED)
+    } else if recheck_primary {
+        Color::WHITE
+    } else {
+        Color::srgb(TEXT)
+    };
+    let recheck_label = if s.checking { "Checking…" } else { "↻ Re-check" };
+
+    let recheck_btn = el()
+        .key("recheck")
+        .role("button")
+        .label("Re-check prerequisites")
+        .focusable(recheck_enabled)
+        .disabled(!recheck_enabled)
+        .press_on_return()
+        .cursor(if recheck_enabled { Cursor::Pointer } else { Cursor::Default })
+        .center()
+        .h(46.0 * u)
+        .px(16.0 * u)
+        .radius(10.0 * u)
+        .fill(recheck_bg)
+        .hover_fill(if recheck_enabled { recheck_bg.brightness(1.12) } else { recheck_bg })
+        .press_fill(if recheck_enabled { recheck_bg.brightness(0.92) } else { recheck_bg })
+        .border(1.0, if recheck_primary { Color::srgb(ACCENT) } else { Color::srgb(0x363b48) })
+        .on_press(|v: &mut View, tx: &mut Tx| v.recheck(tx))
+        .child(text(recheck_label).font(ts(14.0 * u, 600.0)).color(recheck_fg));
+
+    let enter_label: String = if s.checking {
+        "Checking system…".into()
+    } else if failed {
+        "Fix issues above".into()
+    } else if !ready {
+        format!("Loading models ({done_steps}/5)…")
+    } else if s.entered_once {
+        "Back to 銀月 →".into()
+    } else {
+        "Enter 銀月 →".into()
+    };
+    let enter_bg = if can_enter { Color::srgb(ACCENT) } else { Color::srgb(DISABLED) };
+
+    let enter_btn = el()
+        .key("enter-avatar")
+        .role("button")
+        .label(enter_label.clone())
+        .focusable(can_enter)
+        .disabled(!can_enter)
+        .press_on_return()
+        .cursor(if can_enter { Cursor::Pointer } else { Cursor::Default })
+        .center()
+        .grow(1.0)
+        .h(46.0 * u)
+        .px(18.0 * u)
+        .radius(10.0 * u)
+        .fill(enter_bg)
+        .hover_fill(if can_enter { enter_bg.brightness(1.08) } else { enter_bg })
+        .press_fill(if can_enter { enter_bg.brightness(0.92) } else { enter_bg })
+        .on_press(|v: &mut View, tx: &mut Tx| v.enter_avatar(tx))
+        .child(text(enter_label).font(ts(15.0 * u, 650.0)).color(if can_enter { Color::WHITE } else { Color::srgb(MUTED) }));
+
+    let footer = row()
+        .key("preflight-footer")
+        .w_full()
+        .center_y()
+        .gap(10.0 * u)
+        .px(16.0 * u)
+        .py(12.0 * u)
+        .fill(Color::srgb(0x12141a))
+        .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER))
+        .child(recheck_btn)
+        .child(enter_btn);
+
+    col()
+        .key("preflight-screen")
+        .w_full()
+        .h_full()
+        .fill(Color::srgb(BG))
+        .child(header)
+        .child(summary_row)
+        .child(body)
+        .child(footer)
+}
+
+fn action_button(key: &'static str, label: &'static str, bg: u32, ready: bool, u: f32) -> El {
+    let fill = Color::srgb(bg);
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .center()
+        .h(56.0 * u)
+        .px(18.0 * u)
+        .radius(10.0 * u)
+        .fill(fill)
+        .hover_fill(if ready { fill.brightness(1.08) } else { fill })
+        .press_fill(if ready { fill.brightness(0.92) } else { fill })
+        .child(text(label).font(ts(18.0 * u, 500.0)).color(if ready { Color::WHITE } else { Color::srgb(MUTED) }))
+}
+
+fn avatar_screen(s: &View, u: f32) -> El {
+    let ready = s.is_ready();
+    let rec = s.mic.rec.load(Ordering::Relaxed);
+    let hf = s.mic.hands_free.load(Ordering::Relaxed);
+    let warns = s.report.as_ref().map_or(0, Report::warnings);
+
+    let avatar_el = s.frame_size.and_then(|(fw, fh)| {
+        (fw > 0 && fh > 0).then(|| {
+            el().key("avatar")
+                .aspect_fit(fw as f32 / fh as f32)
+                .pixels(&s.avatar_pixels)
+        })
+    });
+
+    let chat_overlay = col()
+        .key("chat")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .gap(6.0 * u)
+        .padding(12.0 * u)
+        .children(s.msgs.iter().rev().take(4).rev().enumerate().map(|(idx, (user, msg))| {
+            let (bg, fg) = if *user {
+                (Color::srgba(0x4f8cffe6), Color::WHITE)
+            } else {
+                (Color::srgba(0x181a20d9), Color::srgb(TEXT))
+            };
+            let bubble = el()
+                .key(format!("msg-{idx}"))
+                .shrink()
+                .max_w_frac(0.85)
+                .px(12.0 * u)
+                .py(8.0 * u)
+                .radius(12.0 * u)
+                .fill(bg)
+                .child(
+                    text(msg.as_str())
+                        .font(ts(18.0 * u, 400.0))
+                        .color(fg)
+                        .wrap()
+                        .shrink()
+                        .max_w_full(),
+                );
+            let r = row().w_full();
+            if *user {
+                r.justify_end().child(bubble)
+            } else {
+                r.justify_start().child(bubble)
+            }
+        }));
+
+    let stage = col()
+        .key("stage")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .items_center()
+        .justify_end()
+        .clip_rounded(0.0)
+        .gradient(Color::srgb(0x2b3550), Color::srgb(0x12151d))
+        .children(avatar_el)
+        .child(chat_overlay);
+
+    let (pill_label, pill_fg, pill_bg, pill_border) = if warns > 0 {
+        let l = if warns == 1 { "⚠ 1 warning".to_string() } else { format!("⚠ {warns} warnings") };
+        (l, Color::srgb(WARN), Color::srgba(0xf5a62326), Color::srgb(WARN))
+    } else {
+        ("✓ Preflight".to_string(), Color::srgb(MUTED), Color::srgb(PANEL), Color::srgb(BORDER))
+    };
+
+    let status_bar = row()
+        .key("status-bar")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0 * u)
+        .px(16.0 * u)
+        .pt(6.0 * u)
+        .min_h(24.0 * u)
+        .child(
+            text(s.status.as_str())
+                .key("status-text")
+                .font(ts(14.0 * u, 400.0))
+                .color(Color::srgb(MUTED))
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(
+            el().key("preflight-btn")
+                .role("button")
+                .label("Open system preflight check")
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .px(9.0 * u)
+                .py(2.0 * u)
+                .radius(999.0)
+                .fill(pill_bg)
+                .hover_fill(pill_bg.brightness(1.15))
+                .border(1.0, pill_border)
+                .on_press(|v: &mut View, tx: &mut Tx| v.open_preflight(tx))
+                .child(text(pill_label).font(ts(12.0 * u, 500.0)).color(pill_fg)),
+        );
+
+    let send_bg = if ready { ACCENT } else { DISABLED };
+    let mic_bg = if !ready { DISABLED } else if rec { REC } else { ACCENT };
+    let hf_bg = if !ready { DISABLED } else if hf { REC } else { PANEL };
+
+    let input_field = text_input(&s.input, ts(18.0 * u, 400.0))
+        .key("chat-input")
+        .label("Message")
+        .single_line()
+        .align_y(Align::Center)
+        .placeholder("…or type a message", Color::srgb(TEXT).alpha(0.4))
+        .color(Color::srgb(TEXT))
+        .caret(Color::srgb(ACCENT), Color::srgba(0x4f8cff55))
+        .grow(1.0)
+        .h(52.0 * u)
+        .px(14.0 * u)
+        .radius(10.0 * u)
+        .fill(Color::srgb(PANEL))
+        .border(1.0, Color::srgb(0x333333))
+        .focus_border(Color::srgb(ACCENT))
+        .on_edit(|v: &mut View| &mut v.input)
+        .on_submit(|v: &mut View, tx: &mut Tx| v.submit_input(tx));
+
+    let send_btn = action_button("send", "Send", send_bg, ready, u)
+        .h(52.0 * u)
+        .on_press(|v: &mut View, tx: &mut Tx| v.submit_input(tx));
+
+    let mic_btn = action_button("mic", "Hold to talk", mic_bg, ready, u)
+        .grow(1.0)
+        .on_press(|_: &mut View| {})
+        .on_pressing_change(|v: &mut View, pressing: bool, _| {
+            if pressing {
+                v.mic_down();
+            } else {
+                v.mic_up();
+            }
+        });
+
+    let hf_btn = action_button("hf", "Hands-free", hf_bg, ready, u)
+        .border(1.0, Color::srgb(if ready && hf { REC } else { 0x333333 }))
+        .on_press(|v: &mut View| v.toggle_hands_free());
+
+    let controls = col()
+        .key("controls")
+        .w_full()
+        .gap(8.0 * u)
+        .padding(12.0 * u)
+        .child(row().w_full().gap(8.0 * u).center_y().child(input_field).child(send_btn))
+        .child(row().w_full().gap(8.0 * u).center_y().child(mic_btn).child(hf_btn));
+
+    col()
+        .key("avatar-screen")
+        .w_full()
+        .h_full()
+        .fill(Color::srgb(BG))
+        .child(stage)
+        .child(status_bar)
+        .child(controls)
+}
+
+fn view(s: &View, cx: &mut Cx<View>) -> El {
+    let (vw, vh) = cx.window_size();
+    if s.target_h.load(Ordering::Relaxed) == 0 && vh > 0.0 {
+        // Pre-warm avatar scaling to window device height even while on Preflight so entering Avatar is instant.
+        let h = (vh * cx.env().scale).round() as u32;
+        s.target_h.store(h.max(256), Ordering::Relaxed);
+    }
+    cx.foreground(Color::srgb(TEXT));
+    cx.press_cursor(Cursor::Pointer);
+
+    // sizes are for a ~600 px wide window; a portrait kiosk screen (1080 px) scales everything up to match
+    let u = (vw / 600.0).clamp(1.0, 2.0);
+    match s.screen {
+        Screen::Preflight => preflight_screen(s, u),
+        Screen::Avatar => avatar_screen(s, u),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prereq::{Category, Check, Devices};
+    use rune::{Env, Key, KeyEvent, Mods};
+
+    fn dummy_report(audio_status: Status, model_status: Status, conn_status: Status) -> Report {
+        Report {
+            checks: vec![
+                Check {
+                    category: Category::Hardware,
+                    name: "OpenVINO",
+                    status: Status::Ok,
+                    detail: "[CPU, GPU, NPU] -> wav2lip=NPU, llm=GPU, asr=CPU".into(),
+                    hint: None,
+                },
+                Check {
+                    category: Category::Hardware,
+                    name: "System RAM",
+                    status: Status::Ok,
+                    detail: "30.7 GB".into(),
+                    hint: None,
+                },
+                Check {
+                    category: Category::Hardware,
+                    name: "Audio input",
+                    status: audio_status,
+                    detail: if audio_status == Status::Ok { "Default Mic".into() } else { "no microphone found; voice input disabled".into() },
+                    hint: (audio_status != Status::Ok).then(|| "Connect a microphone or type messages instead".into()),
+                },
+                Check {
+                    category: Category::Models,
+                    name: "Wav2Lip model",
+                    status: model_status,
+                    detail: if model_status == Status::Ok { "models/wav2lip_gan.xml".into() } else { "missing models/wav2lip_gan.xml, models/wav2lip_gan.bin".into() },
+                    hint: (model_status != Status::Ok).then(|| "Run ./deploy/fetch.sh or set W2L_MODEL".into()),
+                },
+                Check {
+                    category: Category::Models,
+                    name: "LLM model",
+                    status: Status::Ok,
+                    detail: "models/Qwen3-1.7B-int4-ov".into(),
+                    hint: None,
+                },
+                Check {
+                    category: Category::Connections,
+                    name: if conn_status == Status::Ok { "Web kiosk port" } else { "LLM endpoint" },
+                    status: conn_status,
+                    detail: if conn_status == Status::Ok {
+                        "http://192.168.1.10:8090 available".into()
+                    } else {
+                        "127.0.0.1:8080 unreachable (Connection refused)".into()
+                    },
+                    hint: (conn_status != Status::Ok).then(|| "Start the service at http://127.0.0.1:8080 or unset LLM_URL".into()),
+                },
+                Check {
+                    category: Category::Connections,
+                    name: "Offline mode",
+                    status: Status::Ok,
+                    detail: "100% local in-process (no internet required)".into(),
+                    hint: None,
+                },
+            ],
+            devices: Devices {
+                available: vec!["CPU".into(), "GPU".into(), "NPU".into()],
+                ov: "NPU".into(),
+                llm: "GPU".into(),
+                asr: "CPU".into(),
+                sr: None,
+                cache_dir: None,
+            },
+        }
+    }
+
+    fn make_test_view(report: Option<Report>, screen: Screen, ready: bool) -> (View, tokio::runtime::Runtime, Option<tokio::sync::mpsc::Receiver<Message>>) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (ev_tx, ev_rx) = EvTx::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let loader = LoaderHandle { tx: ev_tx.clone(), stop: stop.clone() };
+        let (send, recv) = if ready {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let mic = Arc::new(MicState::new(ev_tx.clone()));
+        mic.paused.store(screen != Screen::Avatar || !ready, Ordering::Relaxed);
+        let checks = report.as_ref().map_or_else(Vec::new, |r| r.checks.clone());
+        let checking = report.is_none();
+        let ok = report.as_ref().is_some_and(Report::ok);
+        let mut steps = default_steps(None);
+        if ready {
+            steps = [
+                StepState::Done("58 frames".into()),
+                StepState::Done("Voice ready (CPU)".into()),
+                StepState::Done("Lip-sync ready (NPU)".into()),
+                StepState::Done("ASR ready (SenseVoiceSmall, CPU)".into()),
+                StepState::Done("LLM ready (GPU)".into()),
+            ];
+        }
+        let mut v = View {
+            screen,
+            kiosk: false,
+            entered_once: screen == Screen::Avatar,
+            checking,
+            checks,
+            category_filter: None,
+            web_serving: Arc::new(AtomicBool::new(false)),
+            avatar_pixels: Pixels::new(),
+            frame_size: None,
+            msgs: Vec::new(),
+            bot_open: false,
+            status: String::new(),
+            busy: false,
+            speaking: false,
+            turn: 0,
+            input: TextEdit::default(),
+            send,
+            mic,
+            has_mic: true,
+            target_h: Arc::new(AtomicU32::new(0)),
+            stop,
+            player: Arc::new(stream::Player::default()),
+            speaker_queue: None,
+            ev_tx,
+            ev_rx,
+            loader,
+            rt: rt.handle().clone(),
+            start_fn: Arc::new(|_, _, _, _, _| {}),
+            report,
+            avatar_path: "assets/fox9.json".into(),
+            avatar: None,
+            media_started: false,
+            steps,
+            loading: !checking && ok && !ready,
+            load_err: None,
+            spinner: 0,
+            last_spin: -1.0,
+        };
+        if !ready {
+            v.update_loading_status();
+        }
+        (v, rt, recv)
+    }
 
     #[test]
-    fn frame_paste_swizzles_rgb_to_bgr_and_preserves_alpha() {
+    fn frame_paste_keeps_rgba_and_preserves_alpha() {
         let mut base = RgbaImage::new(10, 10);
         for p in base.pixels_mut() {
-            *p = image::Rgba([10, 20, 30, 177]); // BGRA with alpha=177
+            *p = image::Rgba([10, 20, 30, 177]); // RGBA with alpha=177
         }
         let frames = Frames { base: vec![base], k: 1.0, left: 2, has_alpha: true };
         let patch = Patch { x: 4, y: 3, img: image::RgbImage::from_pixel(4, 3, image::Rgb([200, 100, 50])) };
-        let out = frames.frame(0, Some(&patch));
-        // Inside patch: x = (4 - 2)..(4 - 2 + 4) = 2..6, y = 3..6 -> BGR=(50, 100, 200), alpha preserved (177)
-        assert_eq!(out.get_pixel(2, 3).0, [50, 100, 200, 177]);
-        assert_eq!(out.get_pixel(5, 5).0, [50, 100, 200, 177]);
+        let mut raw = Vec::new();
+        let (w, h) = frames.write_frame(0, Some(&patch), &mut raw);
+        let out = RgbaImage::from_raw(w, h, raw).unwrap();
+        // Inside patch: x = (4 - 2)..(4 - 2 + 4) = 2..6, y = 3..6 -> RGB=(200, 100, 50), alpha preserved (177)
+        assert_eq!(out.get_pixel(2, 3).0, [200, 100, 50, 177]);
+        assert_eq!(out.get_pixel(5, 5).0, [200, 100, 50, 177]);
         // Outside patch: unchanged
         assert_eq!(out.get_pixel(1, 3).0, [10, 20, 30, 177]);
         assert_eq!(out.get_pixel(6, 5).0, [10, 20, 30, 177]);
+    }
+
+    #[test]
+    fn preflight_first_screen_filters_and_enters_avatar_headlessly() {
+        // Launch starts in checking state on Screen::Preflight before any report arrives
+        let (v, _rt_tok, _) = make_test_view(None, Screen::Preflight, false);
+        let loader = v.loader.clone();
+        let mut rt = build_app(v, false).headless_runtime((540.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("preflight-screen").is_some(), "starts on Preflight first screen");
+        assert!(rt.find("avatar-screen").is_none(), "avatar screen hidden until entered");
+        assert!(rt.state.target_h.load(Ordering::Relaxed) >= 256, "target_h pre-warmed on frame 1");
+
+        // Stream checks + report -> enters loading state
+        let rep = dummy_report(Status::Warn, Status::Ok, Status::Ok);
+        for c in &rep.checks {
+            loader.check(c.clone());
+        }
+        loader.report(rep);
+        loader.step(Step::Llm, StepState::Running("Loading language model (GPU)…".into()));
+        rt.frame(0.15);
+        assert_eq!(rt.state.spinner, 1, "spinner advances after 120 ms");
+        assert!(!rt.state.can_enter(), "cannot enter avatar while models are still loading");
+        assert!(rt.find("section-cat-hardware").is_some());
+        assert!(rt.find("section-cat-models").is_some());
+        assert!(rt.find("section-cat-connections").is_some());
+
+        // Clicking Hardware summary tile filters to Hardware only; clicking again shows all 3
+        let (hx, hy) = rt.find("cat-hardware").expect("hardware tile present");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.18);
+        assert_eq!(rt.state.category_filter, Some(Category::Hardware));
+        assert!(rt.find("section-cat-hardware").is_some());
+        assert!(rt.find("section-cat-models").is_none());
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.20);
+        assert_eq!(rt.state.category_filter, None);
+        assert!(rt.find("section-cat-models").is_some());
+
+        // Clicking Enter before ready stays on Preflight
+        let (ex, ey) = rt.find("enter-avatar").expect("enter button present");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.22);
+        assert_eq!(rt.state.screen, Screen::Preflight);
+
+        // Once models are ready, clicking Enter transitions to Avatar screen
+        rt.update(|s, _| {
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            s.send = Some(tx);
+            s.loading = false;
+            for st in &mut s.steps {
+                *st = StepState::Done("Ready".into());
+            }
+        });
+        rt.frame(0.25);
+        assert!(rt.state.can_enter());
+        let (ex, ey) = rt.find("enter-avatar").expect("enter button enabled");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.28);
+        assert_eq!(rt.state.screen, Screen::Avatar);
+        assert!(rt.find("avatar-screen").is_some(), "entered Avatar screen");
+        assert!(!rt.state.mic.paused.load(Ordering::Relaxed), "mic unpaused on Avatar screen");
+
+        // Clicking the status bar preflight pill returns to Preflight and pauses hands-free mic
+        let (px, py) = rt.find("preflight-btn").expect("preflight pill visible on Avatar screen");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.32);
+        assert_eq!(rt.state.screen, Screen::Preflight);
+        assert!(rt.state.mic.paused.load(Ordering::Relaxed), "mic paused while viewing Preflight");
+    }
+
+    #[test]
+    fn preflight_blocks_entry_on_failed_model_or_connection() {
+        let rep = dummy_report(Status::Ok, Status::Fail, Status::Fail);
+        let (v, _rt_tok, _) = make_test_view(Some(rep), Screen::Preflight, false);
+        let mut rt = build_app(v, false).headless_runtime((540.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!rt.state.can_enter(), "failed checks block entry");
+        assert!(rt.find("recheck").is_some(), "Re-check button present on failure");
+        let (ex, ey) = rt.find("enter-avatar").expect("enter button present");
+        rt.pointer_down(ex, ey);
+        rt.pointer_up(ex, ey);
+        rt.frame(0.05);
+        assert_eq!(rt.state.screen, Screen::Preflight, "clicking disabled Enter stays on Preflight");
+    }
+
+    #[test]
+    fn chat_input_hold_to_talk_and_hands_free_work_headlessly() {
+        let (v, _rt_tok, mut rx) = make_test_view(Some(dummy_report(Status::Ok, Status::Ok, Status::Ok)), Screen::Avatar, true);
+        let mut rt = build_app(v, false).headless_runtime((540.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Type Chinese text into chat-input and submit with Enter
+        rt.update(|s, tx| {
+            s.input.replace_text("你和韩立是什么关系？");
+            tx.focus("chat-input", false);
+        });
+        rt.frame(0.02);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(0.04);
+        assert!(rt.state.input.text.is_empty(), "input cleared on submit");
+        assert_eq!(rt.state.msgs.len(), 1);
+        assert_eq!(rt.state.msgs[0], (true, "你和韩立是什么关系？".into()));
+        let sent = rx.as_mut().unwrap().try_recv().expect("chat message sent");
+        assert!(matches!(sent, Message::Text(t) if t.contains("你和韩立是什么关系？")));
+
+        // Stream a bot reply back and verify bubble appears
+        let turn = rt.state.turn;
+        let _ = rt.state.ev_tx.send(Ev::Server(serde_json::json!({
+            "type": "bot",
+            "turn": turn,
+            "text": "我与韩立是好友，也是青竹蜂云剑的器灵。"
+        })));
+        let _ = rt.state.ev_tx.send(Ev::Server(serde_json::json!({ "type": "done", "turn": turn })));
+        rt.frame(0.06);
+        assert!(!rt.state.busy);
+        assert_eq!(rt.state.msgs.len(), 2);
+        assert!(rt.find("msg-1").is_some());
+
+        // Hold to talk: press down on mic, drag outside button, release -> stops recording
+        let (mx, my) = rt.find("mic").expect("mic button present");
+        rt.pointer_down(mx, my);
+        rt.frame(0.08);
+        assert!(rt.state.mic.rec.load(Ordering::Relaxed), "recording starts on pointer down");
+        rt.pointer_move(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.10);
+        assert!(!rt.state.mic.rec.load(Ordering::Relaxed), "recording stops even when released outside button");
+
+        // Hands-free toggle
+        let (hx, hy) = rt.find("hf").expect("hands-free button present");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.12);
+        assert!(rt.state.mic.hands_free.load(Ordering::Relaxed));
+        assert_eq!(rt.state.status, "Hands-free: listening");
+    }
+
+    #[test]
+    fn headless_offscreen_render_snapshots_and_frame_budget() {
+        use rune::render::{write_png, Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
+
+        let Some(gpu) = Gpu::test_headless() else {
+            return; // bare CI host without Vulkan/Metal/DX12 adapter
+        };
+        let (w, h) = (540u32, 860u32);
+        let scale = 1.0f32;
+
+        // 1. Real system preflight report (or realistic fallback on bare CI)
+        let report = if std::path::Path::new("assets/fox9.json").is_file() {
+            prereq::run("assets/fox9.json")
+        } else {
+            dummy_report(Status::Warn, Status::Ok, Status::Ok)
+        };
+        let (mut v, _rt_tok, _) = make_test_view(Some(report.clone()), Screen::Preflight, true);
+
+        let (fw, fh, rgba0) = if let Ok(av) = Avatar::load("assets/fox9.json") {
+            let frames = Frames::new(&av, h).unwrap();
+            let mut raw = Vec::new();
+            let (fw, fh) = frames.write_frame(0, None, &mut raw);
+            (fw, fh, raw)
+        } else {
+            let (fw, fh) = (256u32, 384u32);
+            let mut raw = vec![0u8; (fw * fh * 4) as usize];
+            for px in raw.chunks_exact_mut(4) {
+                px.copy_from_slice(&[90, 140, 220, 255]);
+            }
+            (fw, fh, raw)
+        };
+        v.avatar_pixels.set(fw, fh, rgba0.clone());
+        v.frame_size = Some((fw, fh));
+
+        let pixels = v.avatar_pixels.clone();
+        let mut rt = build_app(v, false).headless_runtime((w as f32, h as f32), Env::new(true, scale));
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, w, h);
+
+        // Snapshot 1: Preflight first screen (Ready — Hardware, Models & Assets, Connections + Enter 銀月)
+        rt.frame(0.0);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let preflight_ready_px = target.read(&gpu.device);
+        assert_eq!(preflight_ready_px.len(), (w * h * 4) as usize);
+
+        // Snapshot 2: Preflight first screen with failures (missing model + unreachable external endpoint)
+        rt.update(|s, _| {
+            let fail_rep = dummy_report(Status::Warn, Status::Fail, Status::Fail);
+            s.checks = fail_rep.checks.clone();
+            s.report = Some(fail_rep);
+            s.send = None;
+            s.loading = false;
+        });
+        rt.frame(0.10);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let preflight_fail_px = target.read(&gpu.device);
+        assert_ne!(preflight_ready_px, preflight_fail_px, "failure state updates preflight visuals");
+
+        // Snapshot 3: Click Enter 銀月 -> Active Avatar screen with Chinese conversation
+        rt.update(|s, tx| {
+            let (ch_tx, _rx) = tokio::sync::mpsc::channel(4);
+            s.checks = report.checks.clone();
+            s.report = Some(report);
+            s.send = Some(ch_tx);
+            s.loading = false;
+            s.enter_avatar(tx);
+            s.status = "Speaking…".into();
+            s.msgs.push((true, "你和韩立是什么关系？".into()));
+            s.msgs.push((false, "我与韩立是好友，也是他的本命法宝青竹蜂云剑的器灵。".into()));
+        });
+        rt.frame(0.20);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let chat_px = target.read(&gpu.device);
+        assert_ne!(preflight_ready_px, chat_px, "entering avatar transitions screen");
+
+        // Verify avatar is positioned horizontally centered and standing cleanly on the bottom of stage
+        let stage_rect = rt.presented("stage").expect("stage presented").0;
+        let avatar_rect = rt.presented("avatar").expect("avatar presented").0;
+        let stage_bottom = stage_rect[1] + stage_rect[3];
+        let avatar_bottom = avatar_rect[1] + avatar_rect[3];
+        assert!((avatar_bottom - stage_bottom).abs() <= 2.0, "avatar stands on stage bottom: {avatar_rect:?} vs {stage_rect:?}");
+        let stage_cx = stage_rect[0] + stage_rect[2] * 0.5;
+        let avatar_cx = avatar_rect[0] + avatar_rect[2] * 0.5;
+        assert!((avatar_cx - stage_cx).abs() <= 2.0, "avatar centered in stage: {avatar_rect:?} vs {stage_rect:?}");
+
+        // Optional PNG export when RUNE_SNAP_DIR is set (for visual inspection)
+        if let Ok(dir) = std::env::var("RUNE_SNAP_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            write_png(&dir.join("rune-preflight-ready.png"), w, h, &preflight_ready_px).unwrap();
+            write_png(&dir.join("rune-preflight-fail.png"), w, h, &preflight_fail_px).unwrap();
+            write_png(&dir.join("rune-avatar-chat.png"), w, h, &chat_px).unwrap();
+
+            // Benchmark 60 streaming avatar frames via Pixels::replace (zero view rebuilds)
+            let mut times_ms = Vec::with_capacity(60);
+            let mut buf = rgba0;
+            for i in 0..60u32 {
+                let t0 = std::time::Instant::now();
+                let recycled = pixels.replace(fw, fh, buf);
+                rt.frame(0.24 + i as f64 * 0.04);
+                renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+                times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                buf = if recycled.len() == (fw * fh * 4) as usize { recycled } else { vec![0u8; (fw * fh * 4) as usize] };
+            }
+            times_ms.sort_by(|a, b| a.total_cmp(b));
+            let p50 = times_ms[times_ms.len() / 2];
+            let p95 = times_ms[(times_ms.len() * 95) / 100];
+            let max = *times_ms.last().unwrap();
+            eprintln!("RUNE_OFFSCREEN_BENCH: 60 frames ({fw}x{fh} avatar on {w}x{h}) p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms");
+        }
     }
 }

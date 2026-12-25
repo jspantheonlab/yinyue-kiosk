@@ -1,9 +1,39 @@
-//! Startup prerequisite and environment diagnostics: OpenVINO runtime & smart device selection,
-//! writable model cache, required models/assets/voice files, audio devices, web port, and system RAM.
+//! Startup prerequisite and environment diagnostics grouped into Hardware, Models & Assets,
+//! and Connections: OpenVINO runtime & smart device selection, Metal GPU detection, RAM, audio
+//! devices, writable model cache, required models/assets/voice files, web kiosk port, and
+//! external service / model-hub reachability probes.
 use crate::bundle;
 use cpal::traits::{DeviceTrait, HostTrait};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Hardware,
+    Models,
+    Connections,
+}
+
+impl Category {
+    pub const ALL: [Category; 3] = [Category::Hardware, Category::Models, Category::Connections];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Hardware => "Hardware",
+            Category::Models => "Models & Assets",
+            Category::Connections => "Connections",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Category::Hardware => "Hardware",
+            Category::Models => "Models",
+            Category::Connections => "Connections",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -14,10 +44,17 @@ pub enum Status {
 
 #[derive(Clone, Debug)]
 pub struct Check {
+    pub category: Category,
     pub name: &'static str,
     pub status: Status,
     pub detail: String,
     pub hint: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Set true when re-checking from inside a running app whose web server already owns `PORT`.
+    pub web_serving: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -46,27 +83,52 @@ impl Report {
         self.checks.iter().filter(|c| c.status == Status::Warn).count()
     }
 
+    pub fn failures(&self) -> usize {
+        self.checks.iter().filter(|c| c.status == Status::Fail).count()
+    }
+
     pub fn print(&self) {
         crate::log!("=== 銀月 (Yinyue) prerequisite check ===");
-        for c in &self.checks {
-            let tag = match c.status {
-                Status::Ok => " OK ",
-                Status::Warn => "WARN",
-                Status::Fail => "FAIL",
-            };
-            crate::log!("[{tag}] {}: {}", c.name, c.detail);
-            if let Some(h) = &c.hint {
-                crate::log!("       hint: {h}");
+        for cat in Category::ALL {
+            let group: Vec<&Check> = self.checks.iter().filter(|c| c.category == cat).collect();
+            if group.is_empty() {
+                continue;
+            }
+            crate::log!("-- {} --", cat.label());
+            for c in group {
+                let tag = match c.status {
+                    Status::Ok => " OK ",
+                    Status::Warn => "WARN",
+                    Status::Fail => "FAIL",
+                };
+                crate::log!("[{tag}] {}: {}", c.name, c.detail);
+                if let Some(h) = &c.hint {
+                    crate::log!("       hint: {h}");
+                }
             }
         }
-        let fails = self.checks.iter().filter(|c| c.status == Status::Fail).count();
+        let fails = self.failures();
         let warns = self.warnings();
-        let oks = self.checks.len() - warns - fails;
+        let oks = self.checks.len().saturating_sub(warns + fails);
         crate::log!("=== summary: {oks} ok, {warns} warn, {fails} fail ===");
     }
 }
 
+/// Count `(ok, warn, fail)` entries for one category across any slice of checks (works while checks stream in).
+pub fn category_counts(checks: &[Check], category: Category) -> (usize, usize, usize) {
+    let (mut ok, mut warn, mut fail) = (0, 0, 0);
+    for c in checks.iter().filter(|c| c.category == category) {
+        match c.status {
+            Status::Ok => ok += 1,
+            Status::Warn => warn += 1,
+            Status::Fail => fail += 1,
+        }
+    }
+    (ok, warn, fail)
+}
+
 const MIN_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 fn match_device(target: &str, available: &[String]) -> Option<String> {
     if let Some(d) = available.iter().find(|a| a.eq_ignore_ascii_case(target)) {
@@ -118,6 +180,107 @@ fn probe_writable_dir(dir: &Path) -> bool {
     }
 }
 
+fn parse_endpoint(url: &str, allow_https: bool) -> Result<(String, u16), String> {
+    let (default_port, rest) = if let Some(r) = url.strip_prefix("http://") {
+        (80u16, r)
+    } else if allow_https {
+        if let Some(r) = url.strip_prefix("https://") {
+            (443u16, r)
+        } else {
+            return Err("must start with http:// or https://".into());
+        }
+    } else {
+        return Err("must start with http://".into());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.is_empty() {
+        return Err("missing host in URL".into());
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']').ok_or_else(|| "unclosed IPv6 bracket".to_string())?;
+        if host.is_empty() {
+            return Err("empty IPv6 host".into());
+        }
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| format!("invalid port in {authority}"))?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(format!("invalid authority {authority}"));
+        };
+        Ok((host.to_string(), port))
+    } else if let Some((host, p)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(format!("missing host in {authority}"));
+        }
+        let port = p.parse::<u16>().map_err(|_| format!("invalid port in {authority}"))?;
+        Ok((host.to_string(), port))
+    } else {
+        Ok((authority.to_string(), default_port))
+    }
+}
+
+fn probe_tcp(host: &str, port: u16, timeout: Duration) -> Result<u128, String> {
+    let t0 = Instant::now();
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS lookup failed: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for {host}"));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(_) => return Ok(t0.elapsed().as_millis()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.map_or_else(|| "connection failed".into(), |e| e.to_string()))
+}
+
+fn check_endpoint(name: &'static str, env_var: &'static str, url: &str, required: bool, allow_https: bool) -> Check {
+    let fail_status = if required { Status::Fail } else { Status::Warn };
+    match parse_endpoint(url.trim(), allow_https) {
+        Err(msg) => Check {
+            category: Category::Connections,
+            name,
+            status: fail_status,
+            detail: format!("{env_var} invalid ({msg})"),
+            hint: Some(format!("Set a valid {env_var} or unset it to disable")),
+        },
+        Ok((host, port)) => match probe_tcp(&host, port, PROBE_TIMEOUT) {
+            Ok(ms) => Check {
+                category: Category::Connections,
+                name,
+                status: Status::Ok,
+                detail: format!("{host}:{port} reachable ({ms} ms)"),
+                hint: None,
+            },
+            Err(e) => Check {
+                category: Category::Connections,
+                name,
+                status: fail_status,
+                detail: format!("{host}:{port} unreachable ({e})"),
+                hint: Some(if required {
+                    format!("Start the service at {url} or unset {env_var} to use local inference")
+                } else {
+                    format!("Start the collector at {url} or unset {env_var}")
+                }),
+            },
+        },
+    }
+}
+
+/// Non-blocking best-effort LAN IP lookup (UDP `connect` sends zero packets).
+fn local_lan_ip() -> Option<IpAddr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
 fn check_w2l(xml_path: &str) -> Check {
     let xml = Path::new(xml_path);
     let bin = xml.with_extension("bin");
@@ -129,13 +292,14 @@ fn check_w2l(xml_path: &str) -> Check {
         missing.push(bin.display().to_string());
     }
     if missing.is_empty() {
-        Check { name: "Wav2Lip model", status: Status::Ok, detail: xml_path.into(), hint: None }
+        Check { category: Category::Models, name: "Wav2Lip model", status: Status::Ok, detail: xml_path.into(), hint: None }
     } else {
         Check {
+            category: Category::Models,
             name: "Wav2Lip model",
             status: Status::Fail,
             detail: format!("missing {}", missing.join(", ")),
-            hint: Some("Run deploy/fetch.sh or set W2L_MODEL".into()),
+            hint: Some("Run ./deploy/fetch.sh or set W2L_MODEL".into()),
         }
     }
 }
@@ -143,13 +307,14 @@ fn check_w2l(xml_path: &str) -> Check {
 fn check_llm(dir_path: &str) -> Check {
     let dir = Path::new(dir_path);
     if dir.is_dir() && (non_empty_file(&dir.join("openvino_model.xml")) || non_empty_file(&dir.join("openvino_language_model.xml"))) {
-        Check { name: "LLM model", status: Status::Ok, detail: dir_path.into(), hint: None }
+        Check { category: Category::Models, name: "LLM model", status: Status::Ok, detail: dir_path.into(), hint: None }
     } else {
         Check {
+            category: Category::Models,
             name: "LLM model",
             status: Status::Fail,
             detail: format!("missing openvino_model.xml (or openvino_language_model.xml) in {dir_path}"),
-            hint: Some("Run deploy/fetch.sh or set LLM_MODEL".into()),
+            hint: Some("Run ./deploy/fetch.sh or set LLM_MODEL".into()),
         }
     }
 }
@@ -170,10 +335,17 @@ fn default_asr_model() -> String {
 fn check_asr(dir_path: &str) -> Check {
     let asr_url = crate::env("ASR_URL", "");
     if !asr_url.trim().is_empty() {
-        return if asr_url.starts_with("http://") {
-            Check { name: "ASR model", status: Status::Ok, detail: format!("external {asr_url}"), hint: None }
+        return if asr_url.trim().starts_with("http://") {
+            Check {
+                category: Category::Models,
+                name: "ASR model",
+                status: Status::Ok,
+                detail: format!("external service ({asr_url})"),
+                hint: None,
+            }
         } else {
             Check {
+                category: Category::Models,
                 name: "ASR model",
                 status: Status::Fail,
                 detail: "ASR_URL must start with http://".into(),
@@ -182,17 +354,30 @@ fn check_asr(dir_path: &str) -> Check {
         };
     }
     if crate::asr::SenseVoice::is_model_dir(dir_path) {
-        return Check { name: "ASR model", status: Status::Ok, detail: format!("SenseVoiceSmall INT8 ({dir_path})"), hint: None };
+        return Check {
+            category: Category::Models,
+            name: "ASR model",
+            status: Status::Ok,
+            detail: format!("SenseVoiceSmall INT8 ({dir_path})"),
+            hint: None,
+        };
     }
     let dir = Path::new(dir_path);
     if dir.is_dir() && non_empty_file(&dir.join("openvino_encoder_model.xml")) {
-        Check { name: "ASR model", status: Status::Ok, detail: format!("Whisper ({dir_path})"), hint: None }
+        Check {
+            category: Category::Models,
+            name: "ASR model",
+            status: Status::Ok,
+            detail: format!("Whisper ({dir_path})"),
+            hint: None,
+        }
     } else {
         Check {
+            category: Category::Models,
             name: "ASR model",
             status: Status::Fail,
             detail: format!("missing SenseVoice or Whisper model in {dir_path}"),
-            hint: Some("Run deploy/fetch.sh or set ASR_MODEL / ASR_URL".into()),
+            hint: Some("Run ./deploy/fetch.sh or set ASR_MODEL / ASR_URL".into()),
         }
     }
 }
@@ -200,25 +385,43 @@ fn check_asr(dir_path: &str) -> Check {
 fn check_vad() -> Check {
     let path = crate::env("VAD_MODEL", "models/silero_vad.xml");
     if path.trim().is_empty() {
-        Check { name: "Voice activity (VAD)", status: Status::Ok, detail: "energy RMS (VAD_MODEL disabled)".into(), hint: None }
-    } else if non_empty_file(Path::new(&path)) {
-        Check { name: "Voice activity (VAD)", status: Status::Ok, detail: format!("Silero VAD v5 ({path})"), hint: None }
-    } else {
         Check {
-            name: "Voice activity (VAD)",
-            status: Status::Warn,
-            detail: format!("missing {path}; using energy RMS fallback"),
-            hint: Some("Run deploy/fetch.sh to download Silero VAD v5".into()),
+            category: Category::Models,
+            name: "Voice activity",
+            status: Status::Ok,
+            detail: "energy RMS (VAD_MODEL disabled)".into(),
+            hint: None,
+        }
+    } else {
+        let xml = Path::new(&path);
+        let bin = xml.with_extension("bin");
+        if non_empty_file(xml) && non_empty_file(&bin) {
+            Check {
+                category: Category::Models,
+                name: "Voice activity",
+                status: Status::Ok,
+                detail: format!("Silero VAD v5 ({path})"),
+                hint: None,
+            }
+        } else {
+            Check {
+                category: Category::Models,
+                name: "Voice activity",
+                status: Status::Warn,
+                detail: format!("missing {path} (.xml/.bin); using energy RMS fallback"),
+                hint: Some("Run ./deploy/fetch.sh to download Silero VAD v5".into()),
+            }
         }
     }
 }
 
 fn check_avatar(json_path: &str) -> Check {
     let fail = |detail: String| Check {
+        category: Category::Models,
         name: "Avatar",
         status: Status::Fail,
         detail,
-        hint: Some("Set AVATAR to a valid avatar JSON (e.g. assets/fox7.json)".into()),
+        hint: Some("Set AVATAR to a valid avatar JSON (e.g. assets/fox9.json)".into()),
     };
     let text = match std::fs::read_to_string(json_path) {
         Ok(t) => t,
@@ -245,7 +448,13 @@ fn check_avatar(json_path: &str) -> Check {
                 return fail(format!("missing first alpha mask {}", first_a.display()));
             }
         }
-        Check { name: "Avatar", status: Status::Ok, detail: format!("{json_path} ({count} frames)"), hint: None }
+        Check {
+            category: Category::Models,
+            name: "Avatar",
+            status: Status::Ok,
+            detail: format!("{json_path} ({count} frames)"),
+            hint: None,
+        }
     } else if let Some(img) = meta["image"].as_str() {
         let valid_box = meta["box"].as_array().is_some_and(|b| b.len() == 4);
         if !valid_box {
@@ -255,7 +464,13 @@ fn check_avatar(json_path: &str) -> Check {
         if !non_empty_file(&p) {
             return fail(format!("missing avatar image {}", p.display()));
         }
-        Check { name: "Avatar", status: Status::Ok, detail: format!("{json_path} (still image)"), hint: None }
+        Check {
+            category: Category::Models,
+            name: "Avatar",
+            status: Status::Ok,
+            detail: format!("{json_path} (still image)"),
+            hint: None,
+        }
     } else {
         fail(format!("{json_path}: expected \"frames\" or \"image\" field"))
     }
@@ -282,16 +497,18 @@ fn check_tts_model(dir_path: &str, voice_wav: &str) -> Check {
             .is_some_and(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "xml") && non_empty_file(&e.path())));
     if !has_xml {
         return Check {
+            category: Category::Models,
             name: "Voice / TTS",
             status: Status::Fail,
             detail: format!("no TTS_URL and no OpenVINO TTS model in {dir_path}"),
-            hint: Some("Run deploy/fetch.sh, set TTS_URL, or set TTS_MODEL".into()),
+            hint: Some("Run ./deploy/fetch.sh, set TTS_URL, or set TTS_MODEL".into()),
         };
     }
     if dir.join("openvino_talker_model.xml").is_file() {
         let missing = check_voice_ref(voice_wav);
         if !missing.is_empty() {
             return Check {
+                category: Category::Models,
                 name: "Voice / TTS",
                 status: Status::Fail,
                 detail: format!("missing voice reference: {}", missing.join(", ")),
@@ -299,7 +516,13 @@ fn check_tts_model(dir_path: &str, voice_wav: &str) -> Check {
             };
         }
     }
-    Check { name: "Voice / TTS", status: Status::Ok, detail: format!("OpenVINO TTS ({dir_path})"), hint: None }
+    Check {
+        category: Category::Models,
+        name: "Voice / TTS",
+        status: Status::Ok,
+        detail: format!("OpenVINO TTS ({dir_path})"),
+        hint: None,
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -364,21 +587,34 @@ fn system_ram_bytes() -> Option<u64> {
 
 /// Run all startup prerequisite checks for `avatar` and compute the resolved OpenVINO device plan.
 pub fn run(avatar: &str) -> Report {
-    let mut checks = Vec::new();
+    run_streaming(avatar, Options::default(), |_| {})
+}
 
-    // 1. OpenVINO runtime & available devices
+/// Run all startup prerequisite checks, invoking `on_check` as each Hardware, Models & Assets,
+/// and Connections check completes so the UI can stream live progress on the Preflight screen.
+pub fn run_streaming(avatar: &str, opts: Options, mut on_check: impl FnMut(&Check)) -> Report {
+    let mut checks = Vec::new();
+    let mut push = |c: Check| {
+        on_check(&c);
+        checks.push(c);
+    };
+
+    // ==================== 1. HARDWARE ====================
     let ov_devs: anyhow::Result<Vec<String>> = (|| {
         let core = openvino::Core::new()?;
         Ok(core.available_devices()?.into_iter().map(|d| d.to_string()).collect())
     })();
+    let mut ov_ok = true;
     let available: Vec<String> = match ov_devs {
         Ok(devs) => devs,
         Err(e) => {
-            checks.push(Check {
-                name: "OpenVINO runtime",
+            ov_ok = false;
+            push(Check {
+                category: Category::Hardware,
+                name: "OpenVINO",
                 status: Status::Fail,
                 detail: format!("failed to initialize OpenVINO: {e}"),
-                hint: Some("Check OpenVINO libraries in third_party/ov or lib/, or run deploy/fetch.sh".into()),
+                hint: Some("Check OpenVINO libraries in third_party/ov or lib/, or run ./deploy/fetch.sh".into()),
             });
             Vec::new()
         }
@@ -391,19 +627,21 @@ pub fn run(avatar: &str) -> Report {
     let (sr_dev, sr_warn) = resolve_device(&crate::env("SR_DEVICE", "GPU"), &available, &["GPU", "CPU"]);
     let sr_forced_cpu = std::env::var("SR_DEVICE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("CPU"));
 
-    if checks.is_empty() {
+    if ov_ok {
         if available.is_empty() {
-            checks.push(Check {
-                name: "OpenVINO runtime",
+            push(Check {
+                category: Category::Hardware,
+                name: "OpenVINO",
                 status: Status::Fail,
                 detail: "no OpenVINO inference devices found".into(),
                 hint: Some("Verify OpenVINO plugins (plugins.xml) next to libopenvino".into()),
             });
         } else {
-            checks.push(Check {
-                name: "OpenVINO runtime",
+            push(Check {
+                category: Category::Hardware,
+                name: "OpenVINO",
                 status: Status::Ok,
-                detail: format!("devices [{}] -> wav2lip={ov_dev}, llm={llm_dev}, asr={asr_dev}", available.join(", ")),
+                detail: format!("[{}] -> wav2lip={ov_dev}, llm={llm_dev}, asr={asr_dev}", available.join(", ")),
                 hint: None,
             });
             let mut fallbacks = Vec::new();
@@ -417,7 +655,8 @@ pub fn run(avatar: &str) -> Report {
                 fallbacks.push(format!("ASR_DEVICE: {w}"));
             }
             if !fallbacks.is_empty() {
-                checks.push(Check {
+                push(Check {
+                    category: Category::Hardware,
                     name: "Device fallback",
                     status: Status::Warn,
                     detail: fallbacks.join("; "),
@@ -427,50 +666,125 @@ pub fn run(avatar: &str) -> Report {
         }
     }
 
-    let sr = if sr_model.trim().is_empty() {
-        None
-    } else if sr_dev == "CPU" && !sr_forced_cpu {
-        checks.push(Check {
-            name: "Mouth upscaler",
-            status: Status::Warn,
-            detail: "Mouth upscaler off on CPU to keep 25 fps".into(),
-            hint: Some("Set SR_MODEL= in kiosk.env to silence, or SR_DEVICE=CPU to force".into()),
+    let use_metal = bundle::use_metal();
+    if use_metal {
+        push(Check {
+            category: Category::Hardware,
+            name: "Metal GPU",
+            status: Status::Ok,
+            detail: "Apple Silicon Metal (in-process Candle LLM + TTS)".into(),
+            hint: None,
         });
-        None
-    } else {
-        let sr_p = Path::new(&sr_model);
-        if non_empty_file(sr_p) && non_empty_file(&sr_p.with_extension("bin")) {
-            if let Some(w) = sr_warn {
-                checks.push(Check {
-                    name: "Mouth upscaler",
+    }
+
+    // System RAM
+    match system_ram_bytes() {
+        Some(bytes) => {
+            let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            if bytes < MIN_RAM_BYTES {
+                push(Check {
+                    category: Category::Hardware,
+                    name: "System RAM",
                     status: Status::Warn,
-                    detail: format!("{sr_model} on {sr_dev} ({w})"),
-                    hint: None,
+                    detail: format!("{gb:.1} GB (8 GB minimum, 16 GB recommended)"),
+                    hint: Some("Close other memory-heavy applications if model loading fails".into()),
                 });
             } else {
-                checks.push(Check {
-                    name: "Mouth upscaler",
+                push(Check {
+                    category: Category::Hardware,
+                    name: "System RAM",
                     status: Status::Ok,
-                    detail: format!("{sr_model} on {sr_dev}"),
+                    detail: format!("{gb:.1} GB"),
                     hint: None,
                 });
             }
-            Some((sr_model, sr_dev))
-        } else {
-            checks.push(Check {
-                name: "Mouth upscaler",
-                status: Status::Warn,
-                detail: format!("missing {sr_model} (.xml/.bin); running without upscaler"),
-                hint: Some("Run deploy/fetch.sh or set SR_MODEL= to disable".into()),
-            });
-            None
         }
-    };
+        None => push(Check {
+            category: Category::Hardware,
+            name: "System RAM",
+            status: Status::Warn,
+            detail: "unable to detect system memory".into(),
+            hint: None,
+        }),
+    }
 
-    // 2. OpenVINO model cache dir
+    // Audio devices (verify default config too: ALSA exposes a virtual "default" device even with no sound card)
+    let host = cpal::default_host();
+    match host.default_output_device() {
+        Some(dev) => match dev.default_output_config() {
+            Ok(cfg) => {
+                let name = dev.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "default output".into());
+                push(Check {
+                    category: Category::Hardware,
+                    name: "Audio output",
+                    status: Status::Ok,
+                    detail: format!("{name} ({} Hz, {} ch)", cfg.sample_rate(), cfg.channels()),
+                    hint: None,
+                });
+            }
+            Err(_) => push(Check {
+                category: Category::Hardware,
+                name: "Audio output",
+                status: Status::Warn,
+                detail: "no usable output device; app will run silent".into(),
+                hint: Some("Connect speakers or headphones".into()),
+            }),
+        },
+        None => push(Check {
+            category: Category::Hardware,
+            name: "Audio output",
+            status: Status::Warn,
+            detail: "no output device found; app will run silent".into(),
+            hint: Some("Connect speakers or headphones".into()),
+        }),
+    }
+    match host.default_input_device() {
+        Some(dev) => match dev.default_input_config() {
+            Ok(cfg) => {
+                let name = dev.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "default input".into());
+                push(Check {
+                    category: Category::Hardware,
+                    name: "Audio input",
+                    status: Status::Ok,
+                    detail: format!("{name} ({} Hz, {} ch)", cfg.sample_rate(), cfg.channels()),
+                    hint: None,
+                });
+            }
+            Err(_) => push(Check {
+                category: Category::Hardware,
+                name: "Audio input",
+                status: Status::Warn,
+                detail: "no usable microphone; voice input disabled".into(),
+                hint: Some(if cfg!(target_os = "macos") {
+                    "Grant access in System Settings > Privacy & Security > Microphone".into()
+                } else {
+                    "Connect a microphone or type messages instead".into()
+                }),
+            }),
+        },
+        None => push(Check {
+            category: Category::Hardware,
+            name: "Audio input",
+            status: Status::Warn,
+            detail: "no microphone found; voice input disabled".into(),
+            hint: Some(if cfg!(target_os = "macos") {
+                "Grant access in System Settings > Privacy & Security > Microphone".into()
+            } else {
+                "Connect a microphone or type messages instead".into()
+            }),
+        }),
+    }
+
+    // OpenVINO model cache dir
     let cache_dir = match std::env::var("OV_CACHE_DIR") {
         Ok(v) if v.trim().is_empty() => {
-            checks.push(Check { name: "Model cache", status: Status::Ok, detail: "disabled (OV_CACHE_DIR is empty)".into(), hint: None });
+            push(Check {
+                category: Category::Hardware,
+                name: "Model cache",
+                status: Status::Ok,
+                detail: "disabled (OV_CACHE_DIR is empty)".into(),
+                hint: None,
+            });
             None
         }
         res => {
@@ -483,10 +797,11 @@ pub fn run(avatar: &str) -> Report {
             };
             if probe_writable_dir(&dir) {
                 let s = dir.to_string_lossy().into_owned();
-                checks.push(Check { name: "Model cache", status: Status::Ok, detail: s.clone(), hint: None });
+                push(Check { category: Category::Hardware, name: "Model cache", status: Status::Ok, detail: s.clone(), hint: None });
                 Some(s)
             } else {
-                checks.push(Check {
+                push(Check {
+                    category: Category::Hardware,
                     name: "Model cache",
                     status: Status::Warn,
                     detail: format!("{} is not writable; caching disabled", dir.display()),
@@ -497,15 +812,66 @@ pub fn run(avatar: &str) -> Report {
         }
     };
 
-    // 3. Required models & assets
-    let use_metal = bundle::use_metal();
-    let llm_url = crate::env("LLM_URL", "");
-    checks.push(check_w2l(&crate::env("W2L_MODEL", "models/wav2lip_gan.xml")));
-    if !llm_url.trim().is_empty() {
-        if llm_url.starts_with("http://") {
-            checks.push(Check { name: "LLM model", status: Status::Ok, detail: format!("external {llm_url}"), hint: None });
+    // ==================== 2. MODELS & ASSETS ====================
+    push(check_w2l(&crate::env("W2L_MODEL", "models/wav2lip_gan.xml")));
+
+    let sr = if sr_model.trim().is_empty() {
+        None
+    } else if sr_dev == "CPU" && !sr_forced_cpu {
+        push(Check {
+            category: Category::Models,
+            name: "Mouth upscaler",
+            status: Status::Warn,
+            detail: "disabled on CPU to keep 25 fps".into(),
+            hint: Some("Set SR_MODEL= in kiosk.env to silence, or SR_DEVICE=CPU to force".into()),
+        });
+        None
+    } else {
+        let sr_p = Path::new(&sr_model);
+        if non_empty_file(sr_p) && non_empty_file(&sr_p.with_extension("bin")) {
+            if let Some(w) = sr_warn {
+                push(Check {
+                    category: Category::Models,
+                    name: "Mouth upscaler",
+                    status: Status::Warn,
+                    detail: format!("{sr_model} on {sr_dev} ({w})"),
+                    hint: None,
+                });
+            } else {
+                push(Check {
+                    category: Category::Models,
+                    name: "Mouth upscaler",
+                    status: Status::Ok,
+                    detail: format!("{sr_model} on {sr_dev}"),
+                    hint: None,
+                });
+            }
+            Some((sr_model, sr_dev))
         } else {
-            checks.push(Check {
+            push(Check {
+                category: Category::Models,
+                name: "Mouth upscaler",
+                status: Status::Warn,
+                detail: format!("missing {sr_model} (.xml/.bin); running without upscaler"),
+                hint: Some("Run ./deploy/fetch.sh or set SR_MODEL= to disable".into()),
+            });
+            None
+        }
+    };
+
+    let llm_url = crate::env("LLM_URL", "");
+    if !llm_url.trim().is_empty() {
+        if llm_url.trim().starts_with("http://") {
+            push(Check {
+                category: Category::Models,
+                name: "LLM model",
+                status: Status::Ok,
+                detail: format!("external service ({llm_url})"),
+                hint: None,
+            });
+        } else {
+            push(Check {
+                category: Category::Models,
                 name: "LLM model",
                 status: Status::Fail,
                 detail: "LLM_URL must start with http://".into(),
@@ -514,40 +880,51 @@ pub fn run(avatar: &str) -> Report {
         }
     } else if use_metal {
         let gguf = crate::env("METAL_LLM_MODEL", "models/Qwen3-1.7B-Q4_K_M.gguf");
-        checks.push(Check { name: "LLM model", status: Status::Ok, detail: format!("Rust Metal GPU ({gguf})"), hint: None });
+        let tok = crate::env("METAL_LLM_TOKENIZER", "models/Qwen3-1.7B-tokenizer.json");
+        if non_empty_file(Path::new(&gguf)) && non_empty_file(Path::new(&tok)) {
+            push(Check {
+                category: Category::Models,
+                name: "LLM model",
+                status: Status::Ok,
+                detail: format!("Rust Metal GPU ({gguf})"),
+                hint: None,
+            });
+        } else {
+            push(Check {
+                category: Category::Models,
+                name: "LLM model",
+                status: Status::Fail,
+                detail: format!("missing Metal LLM files ({gguf} / {tok})"),
+                hint: Some("Run ./deploy/fetch.sh macos".into()),
+            });
+        }
     } else {
-        checks.push(check_llm(&crate::env("LLM_MODEL", "models/Qwen3-1.7B-int4-ov")));
-    }
-    checks.push(check_asr(&default_asr_model()));
-    checks.push(check_vad());
-    checks.push(check_avatar(avatar));
-    let knowledge = crate::env("KNOWLEDGE", "assets/knowledge/fanren.md");
-    if knowledge.trim().is_empty() {
-        checks.push(Check { name: "Knowledge pack", status: Status::Ok, detail: "disabled".into(), hint: None });
-    } else if non_empty_file(Path::new(&knowledge)) {
-        checks.push(Check { name: "Knowledge pack", status: Status::Ok, detail: knowledge, hint: None });
-    } else {
-        checks.push(Check {
-            name: "Knowledge pack",
-            status: Status::Warn,
-            detail: format!("missing {knowledge}; continuing without knowledge pack"),
-            hint: Some("Add the file or set KNOWLEDGE= to silence".into()),
-        });
+        push(check_llm(&crate::env("LLM_MODEL", "models/Qwen3-1.7B-int4-ov")));
     }
 
-    // 4. Voice / TTS
+    push(check_asr(&default_asr_model()));
+    push(check_vad());
+
+    // Voice / TTS
     let voice_wav = crate::env("VOICE", "assets/voice/ref.wav");
     let tts_url = crate::env("TTS_URL", "");
     if !tts_url.trim().is_empty() {
         let mut errs = Vec::new();
-        if !tts_url.starts_with("http://") {
+        if !tts_url.trim().starts_with("http://") {
             errs.push("TTS_URL must start with http://".into());
         }
         errs.extend(check_voice_ref(&voice_wav).into_iter().map(|m| format!("missing {m}")));
         if errs.is_empty() {
-            checks.push(Check { name: "Voice / TTS", status: Status::Ok, detail: format!("external {tts_url}"), hint: None });
+            push(Check {
+                category: Category::Models,
+                name: "Voice / TTS",
+                status: Status::Ok,
+                detail: format!("external service ({tts_url})"),
+                hint: None,
+            });
         } else {
-            checks.push(Check {
+            push(Check {
+                category: Category::Models,
                 name: "Voice / TTS",
                 status: Status::Fail,
                 detail: errs.join("; "),
@@ -555,12 +932,27 @@ pub fn run(avatar: &str) -> Report {
             });
         }
     } else if use_metal {
+        let dir = crate::env("METAL_TTS_MODEL", "models/Qwen3-TTS-12Hz-0.6B-Base");
         let missing = check_voice_ref(&voice_wav);
-        if missing.is_empty() {
-            let dir = crate::env("METAL_TTS_MODEL", "models/Qwen3-TTS-12Hz-0.6B-Base");
-            checks.push(Check { name: "Voice / TTS", status: Status::Ok, detail: format!("Rust Metal Qwen3-TTS ({dir})"), hint: None });
+        if !non_empty_file(&Path::new(&dir).join("model.safetensors")) {
+            push(Check {
+                category: Category::Models,
+                name: "Voice / TTS",
+                status: Status::Fail,
+                detail: format!("missing Metal Qwen3-TTS weights in {dir}"),
+                hint: Some("Run ./deploy/fetch.sh macos".into()),
+            });
+        } else if missing.is_empty() {
+            push(Check {
+                category: Category::Models,
+                name: "Voice / TTS",
+                status: Status::Ok,
+                detail: format!("Rust Metal Qwen3-TTS ({dir})"),
+                hint: None,
+            });
         } else {
-            checks.push(Check {
+            push(Check {
+                category: Category::Models,
                 name: "Voice / TTS",
                 status: Status::Fail,
                 detail: format!("missing voice reference: {}", missing.join(", ")),
@@ -568,57 +960,71 @@ pub fn run(avatar: &str) -> Report {
             });
         }
     } else {
-        checks.push(check_tts_model(&crate::default_tts_model(), &voice_wav));
+        push(check_tts_model(&crate::default_tts_model(), &voice_wav));
     }
 
-    // 5. Audio devices
-    let host = cpal::default_host();
-    match host.default_output_device() {
-        Some(dev) => {
-            let name = dev.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "default output".into());
-            checks.push(Check { name: "Audio output", status: Status::Ok, detail: name, hint: None });
-        }
-        None => checks.push(Check {
-            name: "Audio output",
+    push(check_avatar(avatar));
+
+    let knowledge = crate::env("KNOWLEDGE", "assets/knowledge/fanren.md");
+    if knowledge.trim().is_empty() {
+        push(Check { category: Category::Models, name: "Knowledge pack", status: Status::Ok, detail: "disabled".into(), hint: None });
+    } else if non_empty_file(Path::new(&knowledge)) {
+        push(Check { category: Category::Models, name: "Knowledge pack", status: Status::Ok, detail: knowledge, hint: None });
+    } else {
+        push(Check {
+            category: Category::Models,
+            name: "Knowledge pack",
             status: Status::Warn,
-            detail: "no output device found; app will run silent".into(),
-            hint: Some("Connect speakers or headphones".into()),
-        }),
-    }
-    match host.default_input_device() {
-        Some(dev) => {
-            let name = dev.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "default input".into());
-            checks.push(Check { name: "Audio input", status: Status::Ok, detail: name, hint: None });
-        }
-        None => checks.push(Check {
-            name: "Audio input",
-            status: Status::Warn,
-            detail: "no microphone found; voice input disabled".into(),
-            hint: Some(if cfg!(target_os = "macos") {
-                "Grant access in System Settings > Privacy & Security > Microphone".into()
-            } else {
-                "Connect a microphone or type messages instead".into()
-            }),
-        }),
+            detail: format!("missing {knowledge}; continuing without knowledge pack"),
+            hint: Some("Add the file or set KNOWLEDGE= to silence".into()),
+        });
     }
 
-    // 6. Web port
+    // ==================== 3. CONNECTIONS ====================
     let port_s = crate::env("PORT", "8090");
+    let lan_ip = local_lan_ip();
     if port_s.trim() == "0" {
-        checks.push(Check { name: "Web port", status: Status::Ok, detail: "disabled (PORT=0)".into(), hint: None });
+        push(Check {
+            category: Category::Connections,
+            name: "Web kiosk port",
+            status: Status::Ok,
+            detail: "disabled (PORT=0)".into(),
+            hint: None,
+        });
     } else {
         match port_s.trim().parse::<u16>() {
+            Ok(port) if opts.web_serving => {
+                let addr = lan_ip.map_or_else(|| format!("0.0.0.0:{port}"), |ip| format!("http://{ip}:{port}"));
+                push(Check {
+                    category: Category::Connections,
+                    name: "Web kiosk port",
+                    status: Status::Ok,
+                    detail: format!("{addr} serving (active)"),
+                    hint: None,
+                });
+            }
             Ok(port) => match TcpListener::bind(("0.0.0.0", port)) {
-                Ok(_) => checks.push(Check { name: "Web port", status: Status::Ok, detail: format!("0.0.0.0:{port} available"), hint: None }),
-                Err(e) => checks.push(Check {
-                    name: "Web port",
+                Ok(_) => {
+                    let addr = lan_ip.map_or_else(|| format!("0.0.0.0:{port}"), |ip| format!("http://{ip}:{port}"));
+                    push(Check {
+                        category: Category::Connections,
+                        name: "Web kiosk port",
+                        status: Status::Ok,
+                        detail: format!("{addr} available"),
+                        hint: None,
+                    });
+                }
+                Err(e) => push(Check {
+                    category: Category::Connections,
+                    name: "Web kiosk port",
                     status: Status::Warn,
                     detail: format!("port {port} busy ({e})"),
                     hint: Some("Set PORT=<other> or PORT=0 in kiosk.env".into()),
                 }),
             },
-            Err(_) => checks.push(Check {
-                name: "Web port",
+            Err(_) => push(Check {
+                category: Category::Connections,
+                name: "Web kiosk port",
                 status: Status::Warn,
                 detail: format!("invalid PORT value: {port_s}"),
                 hint: Some("Set PORT to a number (default 8090) or 0 to disable".into()),
@@ -626,27 +1032,59 @@ pub fn run(avatar: &str) -> Report {
         }
     }
 
-    // 7. System RAM
-    match system_ram_bytes() {
-        Some(bytes) => {
-            let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            if bytes < MIN_RAM_BYTES {
-                checks.push(Check {
-                    name: "System RAM",
-                    status: Status::Warn,
-                    detail: format!("{gb:.1} GB (8 GB minimum, 16 GB recommended)"),
-                    hint: Some("Close other memory-heavy applications if model loading fails".into()),
-                });
-            } else {
-                checks.push(Check { name: "System RAM", status: Status::Ok, detail: format!("{gb:.1} GB"), hint: None });
-            }
+    let asr_url = crate::env("ASR_URL", "");
+    let mut external_count = 0usize;
+    if !llm_url.trim().is_empty() {
+        external_count += 1;
+        push(check_endpoint("LLM endpoint", "LLM_URL", &llm_url, true, false));
+    }
+    if !asr_url.trim().is_empty() {
+        external_count += 1;
+        push(check_endpoint("ASR endpoint", "ASR_URL", &asr_url, true, false));
+    }
+    if !tts_url.trim().is_empty() {
+        external_count += 1;
+        push(check_endpoint("TTS endpoint", "TTS_URL", &tts_url, true, false));
+    }
+
+    let otel_url = crate::env("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+    if !otel_url.trim().is_empty() {
+        push(check_endpoint("Telemetry (OTLP)", "OTEL_EXPORTER_OTLP_ENDPOINT", &otel_url, false, true));
+    }
+
+    drop(push);
+    let missing_models = checks.iter().any(|c| c.category == Category::Models && c.status == Status::Fail);
+    let net_check = if missing_models {
+        match probe_tcp("huggingface.co", 443, PROBE_TIMEOUT) {
+            Ok(ms) => Some(Check {
+                category: Category::Connections,
+                name: "Model hub",
+                status: Status::Ok,
+                detail: format!("huggingface.co reachable ({ms} ms)"),
+                hint: Some("Run ./deploy/fetch.sh to download missing models".into()),
+            }),
+            Err(e) => Some(Check {
+                category: Category::Connections,
+                name: "Model hub",
+                status: Status::Warn,
+                detail: format!("huggingface.co unreachable ({e})"),
+                hint: Some("Check internet/proxy or copy models/ from another machine".into()),
+            }),
         }
-        None => checks.push(Check {
-            name: "System RAM",
-            status: Status::Warn,
-            detail: "unable to detect system memory".into(),
+    } else if external_count == 0 {
+        Some(Check {
+            category: Category::Connections,
+            name: "Offline mode",
+            status: Status::Ok,
+            detail: "100% local in-process (no internet required)".into(),
             hint: None,
-        }),
+        })
+    } else {
+        None
+    };
+    if let Some(c) = net_check {
+        on_check(&c);
+        checks.push(c);
     }
 
     Report { checks, devices: Devices { available, ov: ov_dev, llm: llm_dev, asr: asr_dev, sr, cache_dir } }
@@ -691,18 +1129,47 @@ mod tests {
     }
 
     #[test]
-    fn report_ok_and_warnings() {
-        let mk = |statuses: &[Status]| Report {
-            checks: statuses.iter().map(|&status| Check { name: "x", status, detail: String::new(), hint: None }).collect(),
+    fn report_ok_warnings_and_category_counts() {
+        let r = Report {
+            checks: vec![
+                Check { category: Category::Hardware, name: "hw1", status: Status::Ok, detail: String::new(), hint: None },
+                Check { category: Category::Hardware, name: "hw2", status: Status::Warn, detail: String::new(), hint: None },
+                Check { category: Category::Models, name: "m1", status: Status::Ok, detail: String::new(), hint: None },
+                Check { category: Category::Connections, name: "c1", status: Status::Fail, detail: String::new(), hint: None },
+            ],
             devices: Devices { available: vec!["CPU".into()], ov: "CPU".into(), llm: "CPU".into(), asr: "CPU".into(), sr: None, cache_dir: None },
         };
-        let r_ok = mk(&[Status::Ok, Status::Warn, Status::Warn]);
-        assert!(r_ok.ok());
-        assert_eq!(r_ok.warnings(), 2);
+        assert!(!r.ok());
+        assert_eq!(r.warnings(), 1);
+        assert_eq!(r.failures(), 1);
+        assert_eq!(category_counts(&r.checks, Category::Hardware), (1, 1, 0));
+        assert_eq!(category_counts(&r.checks, Category::Models), (1, 0, 0));
+        assert_eq!(category_counts(&r.checks, Category::Connections), (0, 0, 1));
+    }
 
-        let r_fail = mk(&[Status::Ok, Status::Warn, Status::Fail]);
-        assert!(!r_fail.ok());
-        assert_eq!(r_fail.warnings(), 1);
+    #[test]
+    fn endpoint_parsing_and_tcp_probe() {
+        assert_eq!(parse_endpoint("http://127.0.0.1:8080/v1/chat", false).unwrap(), ("127.0.0.1".into(), 8080));
+        assert_eq!(parse_endpoint("http://localhost/asr", false).unwrap(), ("localhost".into(), 80));
+        assert_eq!(parse_endpoint("https://collector.local:4318/v1/traces", true).unwrap(), ("collector.local".into(), 4318));
+        assert_eq!(parse_endpoint("http://[::1]:9880/tts", false).unwrap(), ("::1".into(), 9880));
+        assert!(parse_endpoint("https://example.com", false).is_err());
+        assert!(parse_endpoint("ftp://host:21", true).is_err());
+
+        // Live TCP listener should pass connectivity probe; reserved closed port (port 1, outside
+        // ephemeral range so Linux loopback TCP simultaneous-open cannot self-connect) should fail/warn.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok = check_endpoint("LLM endpoint", "LLM_URL", &format!("http://127.0.0.1:{port}/v1/chat"), true, false);
+        assert_eq!(ok.category, Category::Connections);
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.detail.contains("reachable"));
+        drop(listener);
+
+        let fail = check_endpoint("LLM endpoint", "LLM_URL", "http://127.0.0.1:1/v1/chat", true, false);
+        assert_eq!(fail.status, Status::Fail);
+        let warn = check_endpoint("Telemetry (OTLP)", "OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1", false, true);
+        assert_eq!(warn.status, Status::Warn);
     }
 
     #[test]

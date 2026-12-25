@@ -42,8 +42,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq libasound2-dev libfontconfig-dev libssl-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev zstd zip ${{ matrix.os == 'windows' && 'mingw-w64' || '' }}
+          sudo apt-get install -yq libasound2-dev libssl-dev libwayland-client0 libxkbcommon0 libxcb1 libvulkan1 \
+            zstd zip ${{ matrix.os == 'windows' && 'mingw-w64' || '' }}
       - name: fetch models and OpenVINO
         run: deploy/fetch.sh ${{ matrix.os }}
       - name: package

@@ -12,7 +12,6 @@ mod ov;
 mod prereq;
 mod stream;
 mod telemetry;
-mod textinput;
 mod vad;
 
 use anyhow::{bail, Context, Result};
@@ -137,7 +136,7 @@ fn main() -> Result<()> {
     }
     match args.get(1).map(String::as_str) {
         Some("check") => {
-            let avatar = args.get(2).cloned().unwrap_or_else(|| env("AVATAR", "assets/fox7.json"));
+            let avatar = args.get(2).cloned().unwrap_or_else(|| env("AVATAR", "assets/fox9.json"));
             let report = prereq::run(&avatar);
             report.print();
             if !report.ok() {
@@ -159,18 +158,17 @@ fn main() -> Result<()> {
             let port = args.get(3).map(String::as_str).unwrap_or("8080");
             tokio::runtime::Runtime::new()?.block_on(serve(&args[2], port))?;
         }
-        // the desktop app (also what a double-click runs): opens window immediately, loads models + voice in parallel
+        // the desktop app (also what a double-click runs): opens immediately on the Preflight Check screen,
+        // runs hardware/model/connection checks live, then loads models in parallel before entering the avatar screen
         Some("app") | None => {
-            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init(); // gpui reports window / GPU problems here
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init(); // UI/GPU logs go here
             let _otel = telemetry::init()?;
-            let avatar = args.get(2).cloned().unwrap_or_else(|| env("AVATAR", "assets/fox7.json"));
-            let report = prereq::run(&avatar);
-            report.print();
-            let initial_av = Avatar::load(&avatar).map(Arc::new).ok();
+            let avatar = args.get(2).cloned().unwrap_or_else(|| env("AVATAR", "assets/fox9.json"));
             let rt = tokio::runtime::Runtime::new()?;
             let port = env("PORT", "8090");
             let web_started = Arc::new(AtomicBool::new(false));
-            native::run(report, avatar, initial_av, rt.handle().clone(), move |report, av_path, existing_av, loader, rt| {
+            let web_flag = web_started.clone();
+            native::run(avatar, web_started, rt.handle().clone(), move |report, av_path, existing_av, loader, rt| {
                 if !report.ok() {
                     return;
                 }
@@ -202,10 +200,12 @@ fn main() -> Result<()> {
                         if loader.is_stopped() {
                             return;
                         }
-                        if port != "0" && !web_started.swap(true, Ordering::SeqCst) {
+                        if port != "0" && !web_flag.swap(true, Ordering::SeqCst) {
                             let (a, p) = (app.clone(), port.clone());
+                            let wf = web_flag.clone();
                             rt.spawn(async move {
                                 if let Err(e) = serve_app(a, &p).await {
+                                    wf.store(false, Ordering::SeqCst);
                                     crate::log!("web page (port {p}): {e:#}");
                                 }
                             });
