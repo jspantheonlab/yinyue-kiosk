@@ -1,8 +1,9 @@
 //! Wav2Lip on OpenVINO: avatar image or loop clip + streaming mel -> composited RGB frames.
 use crate::mel::{frame_start, MelCol, MelStream};
+use crate::ov;
 use anyhow::{Context, Result};
 use image::{imageops, GenericImageView, RgbImage};
-use openvino::{Core, DeviceType, ElementType, InferRequest, PartialShape, Shape, Tensor};
+use openvino::{ElementType, Shape, Tensor};
 
 pub const FPS: usize = 25;
 const S: usize = 96;
@@ -15,6 +16,7 @@ pub struct Avatar {
     boxes: Vec<[u32; 4]>, // x1, y1, x2, y2 per frame
     pub size: (u32, u32),
     canvas: std::sync::OnceLock<Vec<Vec<u8>>>,
+    faces: std::sync::OnceLock<Vec<RgbImage>>,
 }
 
 impl Avatar {
@@ -36,7 +38,14 @@ impl Avatar {
             Some(pat) => (1..=frames.len()).map(|i| std::fs::read(dir.join(pat.replace("%04d", &format!("{i:04}"))))).collect::<std::io::Result<_>>()?,
             None => Vec::new(),
         };
-        Ok(Self { frames, alphas, boxes: boxes.iter().map(|b| [b[0], b[1], b[2], b[3]]).collect(), size, canvas: Default::default() })
+        Ok(Self {
+            frames,
+            alphas,
+            boxes: boxes.iter().map(|b| [b[0], b[1], b[2], b[3]]).collect(),
+            size,
+            canvas: Default::default(),
+            faces: Default::default(),
+        })
     }
 
     /// Grey JPEG cut-out mask of loop frame `i` (wraps), if the avatar has a transparent background.
@@ -68,6 +77,37 @@ impl Avatar {
     pub fn canvas_size(&self) -> (u32, u32) {
         let (w, h) = self.pic_size();
         (w, if self.alphas.is_empty() { h } else { h + h / 4 })
+    }
+
+    /// Cropped face box of loop frame `i` (wraps). Decoded in parallel on first use directly from JPEG,
+    /// without building the full 2K stream canvas (~15 MB vs ~680 MB).
+    pub fn face_crop(&self, i: usize) -> &RgbImage {
+        &self.faces.get_or_init(|| self.build_faces().expect("avatar frames must decode"))[i % self.frames.len()]
+    }
+
+    fn build_faces(&self) -> Result<Vec<RgbImage>> {
+        let n = self.frames.len();
+        let per = n.div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()));
+        let mut out = vec![RgbImage::new(0, 0); n];
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = out
+                .chunks_mut(per)
+                .enumerate()
+                .map(|(c, chunk)| {
+                    s.spawn(move || {
+                        chunk.iter_mut().enumerate().try_for_each(|(k, dst)| -> Result<()> {
+                            let i = c * per + k;
+                            let img = image::load_from_memory(&self.frames[i])?.to_rgb8();
+                            let b = self.boxes[i];
+                            *dst = imageops::crop_imm(&img, b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
+                            Ok(())
+                        })
+                    })
+                })
+                .collect();
+            jobs.into_iter().try_for_each(|j| j.join().unwrap())
+        })?;
+        Ok(out)
     }
 
     /// RGB stream frame of loop frame `i` (wraps). With alpha, the strip below the picture holds the mask at half size:
@@ -118,10 +158,9 @@ impl Avatar {
     }
 }
 
-/// Wav2Lip face input, 6x96x96 CHW: masked face BGR + reference face BGR, /255.
-fn face_in(img: &RgbImage, b: [u32; 4], dst: &mut [f32]) {
-    let crop = imageops::crop_imm(img, b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
-    let face = imageops::resize(&crop, S as u32, S as u32, imageops::FilterType::Triangle);
+/// Wav2Lip face input from an already-cropped face image, 6x96x96 CHW: masked face BGR + reference face BGR, /255.
+fn face_in_crop(crop: &RgbImage, dst: &mut [f32]) {
+    let face = imageops::resize(crop, S as u32, S as u32, imageops::FilterType::Triangle);
     dst.fill(0.0);
     for (x, y, p) in face.enumerate_pixels() {
         for c in 0..3 {
@@ -135,11 +174,21 @@ fn face_in(img: &RgbImage, b: [u32; 4], dst: &mut [f32]) {
     }
 }
 
+struct Sr {
+    req: ov::InferRequest,
+    _model: ov::CompiledModel,
+    device: String,
+    lo: Tensor,
+}
+
 pub struct Engine {
-    req: InferRequest,
-    _model: openvino::CompiledModel,
+    req: ov::InferRequest,
+    _model: ov::CompiledModel,
     fixed: bool, // static batch: GPU is faster with it, NPU requires it
-    sr: Option<(InferRequest, openvino::CompiledModel, String)>, // optional 4x upscaler for the generated lower face, and its device
+    audio: Tensor,
+    face: Tensor,
+    cached_batch: i64,
+    sr: Option<Sr>, // optional 4x upscaler for the generated lower face
     device: String,
 }
 
@@ -148,40 +197,52 @@ const SR_X: usize = 4;
 
 impl Engine {
     /// `sr`: optional (esrgan_x4.xml, device); the upscaler is skipped with a warning if it can't be compiled.
-    pub fn new(xml: &str, device: &str, sr: Option<(&str, &str)>) -> Result<Self> {
-        let mut core = Core::new()?;
+    pub fn new(xml: &str, device: &str, sr: Option<(&str, &str)>, cache_dir: Option<&str>) -> Result<Self> {
+        let core = ov::Core::new()?;
+        let cache = cache_dir.filter(|s| !s.is_empty());
+        core.configure(device, cache);
         let sr = sr.and_then(|(x, d)| {
+            if d != device {
+                core.configure(d, cache);
+            }
             let r = (|| -> Result<_> {
-                let mut m = core.read_model_from_file(x, &x.replace(".xml", ".bin"))?;
-                m.reshape_single_input(&PartialShape::new_static(4, &[BATCH as i64, 3, (S - SR_TOP) as i64, S as i64])?)?;
-                let c = core.compile_model(&m, DeviceType::from(d))?;
-                Ok((c.create_infer_request()?, c, d.to_string()))
+                let m = core.read_model(x, &x.replace(".xml", ".bin"))?;
+                let shape = [BATCH as i64, 3, (S - SR_TOP) as i64, S as i64];
+                m.reshape_single_static(&shape)?;
+                let c = core.compile_model(&m, d)?;
+                let lo = Tensor::new(ElementType::F32, &Shape::new(&shape)?)?;
+                Ok(Sr { req: c.create_infer_request()?, _model: c, device: d.to_string(), lo })
             })();
             r.map_err(|e| crate::log!("upscaler {x} on {d} disabled: {e}")).ok()
         });
-        let mut model = core.read_model_from_file(xml, &xml.replace(".xml", ".bin"))?;
         let fixed = device != "CPU"; // CPU keeps the dynamic batch so short streaming batches cost less
-        if fixed {
-            let b = BATCH as i64;
-            model.reshape(&[
-                ("audio", &PartialShape::new_static(4, &[b, 1, 80, 16])?),
-                ("face", &PartialShape::new_static(4, &[b, 6, S as i64, S as i64])?),
-            ])?;
-        }
-        let compiled = core.compile_model(&model, DeviceType::from(device))?;
-        Ok(Self { req: compiled.create_infer_request()?, _model: compiled, fixed, sr, device: device.into() })
+        let b = BATCH as i64;
+        let compiled = if fixed {
+            let model = core.read_model(xml, &xml.replace(".xml", ".bin"))?;
+            model.reshape_named_static(&[(c"audio", &[b, 1, 80, 16]), (c"face", &[b, 6, S as i64, S as i64])])?;
+            core.compile_model(&model, device)?
+        } else {
+            core.compile_model_from_file(xml, device)?
+        };
+        let audio = Tensor::new(ElementType::F32, &Shape::new(&[b, 1, 80, 16])?)?;
+        let face = Tensor::new(ElementType::F32, &Shape::new(&[b, 6, S as i64, S as i64])?)?;
+        Ok(Self { req: compiled.create_infer_request()?, _model: compiled, fixed, audio, face, cached_batch: b, sr, device: device.into() })
     }
 
     pub fn has_sr(&self) -> bool {
         self.sr.is_some()
     }
 
-    /// Run Wav2Lip on up to BATCH mel windows, returning the generated faces as RGB images
+    /// Run Wav2Lip on up to BATCH pre-cropped face images and mel windows, returning generated faces as RGB images
     /// (96x96, or 384x384 with only the upscaled lower part filled when the upscaler is on).
-    fn infer(&mut self, faces: &[(RgbImage, [u32; 4])], mels: &[&[MelCol]]) -> Result<Vec<RgbImage>> {
+    fn infer_crops(&mut self, faces: &[&RgbImage], mels: &[&[MelCol]]) -> Result<Vec<RgbImage>> {
         let b = if self.fixed { BATCH } else { mels.len() } as i64; // padded rows are discarded below
-        let mut audio = Tensor::new(ElementType::F32, &Shape::new(&[b, 1, 80, 16])?)?;
-        let a = audio.get_data_mut::<f32>()?;
+        if self.cached_batch != b {
+            self.audio = Tensor::new(ElementType::F32, &Shape::new(&[b, 1, 80, 16])?)?;
+            self.face = Tensor::new(ElementType::F32, &Shape::new(&[b, 6, S as i64, S as i64])?)?;
+            self.cached_batch = b;
+        }
+        let a = self.audio.get_data_mut::<f32>()?;
         for (n, win) in mels.iter().enumerate() {
             for (t, col) in win.iter().enumerate() {
                 for m in 0..80 {
@@ -189,66 +250,110 @@ impl Engine {
                 }
             }
         }
-        let mut face = Tensor::new(ElementType::F32, &Shape::new(&[b, 6, S as i64, S as i64])?)?;
-        for (chunk, (img, b)) in face.get_data_mut::<f32>()?.chunks_mut(6 * S * S).zip(faces) {
-            face_in(img, *b, chunk);
+        if mels.len() < b as usize {
+            a[mels.len() * 80 * 16..].fill(0.0);
         }
-        self.req.set_tensor("audio", &audio)?;
-        self.req.set_tensor("face", &face)?;
+        let fdata = self.face.get_data_mut::<f32>()?;
+        for (chunk, img) in fdata.chunks_mut(6 * S * S).zip(faces) {
+            face_in_crop(img, chunk);
+        }
+        if faces.len() < b as usize {
+            fdata[faces.len() * 6 * S * S..].fill(0.0);
+        }
+        self.req.set_tensor(c"audio", &self.audio)?;
+        self.req.set_tensor(c"face", &self.face)?;
         let t = std::time::Instant::now();
         self.req.infer()?;
         crate::telemetry::busy(&self.device, "wav2lip", t.elapsed());
-        let out = self.req.get_tensor("out")?;
-        let mouths = out.get_data::<f32>()?; // [b, 3, 96, 96] BGR 0..1
+        let out = self.req.get_tensor(c"out")?;
+        let mouths = out.as_f32()?; // [b, 3, 96, 96] BGR 0..1
         let px = |v: f32| (v * 255.0).clamp(0.0, 255.0) as u8;
-        let Some((sr, _, sr_dev)) = &mut self.sr else {
-            return Ok(mouths.chunks(3 * S * S).take(mels.len()).map(|m| {
-                RgbImage::from_fn(S as u32, S as u32, |x, y| {
-                    let i = y as usize * S + x as usize;
-                    image::Rgb([px(m[2 * S * S + i]), px(m[S * S + i]), px(m[i])])
+        let Some(sr) = &mut self.sr else {
+            return Ok(mouths
+                .chunks(3 * S * S)
+                .take(mels.len())
+                .map(|m| {
+                    RgbImage::from_fn(S as u32, S as u32, |x, y| {
+                        let i = y as usize * S + x as usize;
+                        image::Rgb([px(m[2 * S * S + i]), px(m[S * S + i]), px(m[i])])
+                    })
                 })
-            }).collect());
+                .collect());
         };
         let (h, hs, ws) = (S - SR_TOP, (S - SR_TOP) * SR_X, S * SR_X);
-        let mut lo = Tensor::new(ElementType::F32, &Shape::new(&[BATCH as i64, 3, h as i64, S as i64])?)?;
-        for (dst, m) in lo.get_data_mut::<f32>()?.chunks_mut(3 * h * S).zip(mouths.chunks(3 * S * S)) {
+        let lo_data = sr.lo.get_data_mut::<f32>()?;
+        for (dst, m) in lo_data.chunks_mut(3 * h * S).zip(mouths.chunks(3 * S * S)) {
             for c in 0..3 {
                 let src = &m[(2 - c) * S * S + SR_TOP * S..(3 - c) * S * S]; // BGR -> RGB, lower rows
                 dst[c * h * S..(c + 1) * h * S].copy_from_slice(src);
             }
         }
-        sr.set_input_tensor(&lo)?;
+        if (b as usize) < BATCH {
+            lo_data[b as usize * 3 * h * S..].fill(0.0);
+        }
+        sr.req.set_input_tensor(&sr.lo)?;
         let t = std::time::Instant::now();
-        sr.infer()?;
-        crate::telemetry::busy(sr_dev, "upscaler", t.elapsed());
-        let up = sr.get_output_tensor_by_index(0)?;
-        Ok(up.get_data::<f32>()?.chunks(3 * hs * ws).take(mels.len()).map(|u| {
-            RgbImage::from_fn(ws as u32, ws as u32, |x, y| {
-                let y = y as usize;
-                if y < SR_TOP * SR_X { return image::Rgb([0, 0, 0]); } // never blended
-                let i = (y - SR_TOP * SR_X) * ws + x as usize;
-                image::Rgb([px(u[i]), px(u[hs * ws + i]), px(u[2 * hs * ws + i])])
+        sr.req.infer()?;
+        crate::telemetry::busy(&sr.device, "upscaler", t.elapsed());
+        let up = sr.req.get_output_tensor_by_index(0)?;
+        Ok(up
+            .as_f32()?
+            .chunks(3 * hs * ws)
+            .take(mels.len())
+            .map(|u| {
+                RgbImage::from_fn(ws as u32, ws as u32, |x, y| {
+                    let y = y as usize;
+                    if y < SR_TOP * SR_X {
+                        return image::Rgb([0, 0, 0]); // never blended
+                    }
+                    let i = (y - SR_TOP * SR_X) * ws + x as usize;
+                    image::Rgb([px(u[i]), px(u[hs * ws + i]), px(u[2 * hs * ws + i])])
+                })
             })
-        }).collect())
+            .collect())
     }
 
-    fn composite(mut frame: RgbImage, box_: [u32; 4], small: &RgbImage) -> RgbImage {
-        let [x1, y1, x2, y2] = box_;
-        let big = imageops::resize(small, x2 - x1, y2 - y1, imageops::FilterType::Triangle);
-        let (w, h) = big.dimensions();
+    /// Blend the generated lower face onto the cropped face box, feathering top/sides/bottom to hide seams.
+    fn composite_crop(face: &RgbImage, mouth: &RgbImage) -> RgbImage {
+        let (w, h) = face.dimensions();
+        let mut out = face.clone();
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let big = imageops::resize(mouth, w, h, imageops::FilterType::Triangle);
         let ramp = |d: f32, len: f32| (d / len).clamp(0.0, 1.0);
-        for (x, y, p) in big.enumerate_pixels() {
-            // only the lower face changes: fade in below the nose, feather sides/bottom to hide the box seam
-            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
-            let a = ramp(fy - 0.45, 0.15) * ramp(fx, 0.12) * ramp(1.0 - fx, 0.12) * ramp(1.0 - fy, 0.12);
-            if a > 0.0 {
-                let o = frame.get_pixel_mut(x1 + x, y1 + y);
-                for c in 0..3 {
-                    o[c] = (p[c] as f32 * a + o[c] as f32 * (1.0 - a)) as u8;
+        let ax: Vec<f32> = (0..w)
+            .map(|x| {
+                let fx = x as f32 / w as f32;
+                ramp(fx, 0.12) * ramp(1.0 - fx, 0.12)
+            })
+            .collect();
+        let ay: Vec<f32> = (0..h)
+            .map(|y| {
+                let fy = y as f32 / h as f32;
+                ramp(fy - 0.45, 0.15) * ramp(1.0 - fy, 0.12)
+            })
+            .collect();
+        let (src, dst): (&[u8], &mut [u8]) = (big.as_raw(), out.as_mut());
+        let stride = w as usize * 3;
+        for (y, &wy) in ay.iter().enumerate() {
+            if wy == 0.0 {
+                continue;
+            }
+            let row_s = &src[y * stride..(y + 1) * stride];
+            let row_d = &mut dst[y * stride..(y + 1) * stride];
+            for (x, &wx) in ax.iter().enumerate() {
+                let a = wy * wx;
+                if a > 0.0 {
+                    let o = x * 3;
+                    let inv = 1.0 - a;
+                    for c in 0..3 {
+                        row_d[o + c] = (row_s[o + c] as f32 * a + row_d[o + c] as f32 * inv) as u8;
+                    }
                 }
             }
         }
-        frame
+        out
     }
 }
 
@@ -264,8 +369,8 @@ impl Lipsync {
         Self { mel: MelStream::new(), next_frame: 0, start }
     }
 
-    /// Render every frame whose mel window is available. With `last`, also flush the tail.
-    pub fn drain(&mut self, eng: &mut Engine, av: &Avatar, last: bool) -> Result<Vec<(usize, RgbImage)>> {
+    /// Render lip-sync face patches for every frame whose mel window is available. With `last`, also flush the tail.
+    pub fn drain_patches(&mut self, eng: &mut Engine, av: &Avatar, last: bool) -> Result<Vec<(usize, crate::stream::Patch)>> {
         if last {
             self.mel.finish();
         }
@@ -288,18 +393,73 @@ impl Lipsync {
         }
         let mut out = Vec::with_capacity(wins.len());
         for batch in wins.chunks(BATCH) {
-            let faces = (0..batch.len()).map(|k| av.frame(self.start + self.next_frame + k)).collect::<Result<Vec<_>>>()?;
-            let mouths = eng.infer(&faces, batch)?;
-            // one thread per frame: blending into a 2K frame takes ~30 ms, too slow for 25 fps on one core
-            let frames: Vec<_> = std::thread::scope(|s| {
-                let jobs: Vec<_> = mouths.into_iter().zip(faces).map(|(mouth, (img, b))| s.spawn(move || Engine::composite(img, b, &mouth))).collect();
+            let faces: Vec<&RgbImage> = (0..batch.len()).map(|k| av.face_crop(self.start + self.next_frame + k)).collect();
+            let boxes: Vec<[u32; 4]> = (0..batch.len()).map(|k| av.box_at(self.start + self.next_frame + k)).collect();
+            let mouths = eng.infer_crops(&faces, batch)?;
+            let imgs: Vec<RgbImage> = std::thread::scope(|s| {
+                let jobs: Vec<_> = mouths.iter().zip(&faces).map(|(mouth, &face)| s.spawn(move || Engine::composite_crop(face, mouth))).collect();
                 jobs.into_iter().map(|j| j.join().unwrap()).collect()
             });
-            for f in frames {
-                out.push((self.next_frame, f));
+            for (img, b) in imgs.into_iter().zip(boxes) {
+                out.push((self.next_frame, crate::stream::Patch { x: b[0], y: b[1], img }));
                 self.next_frame += 1;
             }
         }
         Ok(out)
+    }
+
+    /// Render every frame whose mel window is available (full frames, for the offline `render` CLI).
+    pub fn drain(&mut self, eng: &mut Engine, av: &Avatar, last: bool) -> Result<Vec<(usize, RgbImage)>> {
+        let start = self.start;
+        self.drain_patches(eng, av, last)?
+            .into_iter()
+            .map(|(idx, p)| {
+                let (mut frame, _) = av.frame(start + idx)?;
+                let (w, h) = frame.dimensions();
+                let pw = p.img.width().min(w.saturating_sub(p.x)) as usize * 3;
+                let (src, dst): (&[u8], &mut [u8]) = (p.img.as_raw(), frame.as_mut());
+                let (s_stride, d_stride) = (p.img.width() as usize * 3, w as usize * 3);
+                for r in 0..p.img.height().min(h.saturating_sub(p.y)) as usize {
+                    let o = (p.y as usize + r) * d_stride + p.x as usize * 3;
+                    dst[o..o + pw].copy_from_slice(&src[r * s_stride..r * s_stride + pw]);
+                }
+                Ok((idx, frame))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_crop_preserves_top_and_feathers_lower_face() {
+        let base = image::Rgb([20, 40, 60]);
+        let fg = image::Rgb([220, 200, 180]);
+        let face = RgbImage::from_pixel(200, 240, base);
+        let mouth = RgbImage::from_pixel(96, 96, fg);
+        let out = Engine::composite_crop(&face, &mouth);
+        assert_eq!(out.dimensions(), (200, 240));
+
+        // Top 45% (fy <= 0.45 => y <= 108) must be strictly untouched
+        for y in 0..=108 {
+            for x in 0..200 {
+                assert_eq!(*out.get_pixel(x, y), base, "top face modified at ({x}, {y})");
+            }
+        }
+        // Left edge (fx = 0) stays untouched
+        for y in 0..240 {
+            assert_eq!(*out.get_pixel(0, y), base, "left seam modified at y={y}");
+        }
+        // Lower center (fx = 0.5, fy = 0.75 => a = 1.0) takes the generated mouth completely
+        assert_eq!(*out.get_pixel(100, 180), fg);
+        // Feather transition at fy = 0.525 (y = 126, a = 0.5) is midway between base and fg
+        let mid = out.get_pixel(100, 126).0;
+        assert!((mid[0] as i32 - 120).abs() <= 1, "expected ~120, got {}", mid[0]);
+        assert!((mid[1] as i32 - 120).abs() <= 1, "expected ~120, got {}", mid[1]);
+        assert!((mid[2] as i32 - 120).abs() <= 1, "expected ~120, got {}", mid[2]);
+        // Degenerate zero-sized crop does not panic
+        assert_eq!(Engine::composite_crop(&RgbImage::new(0, 0), &mouth).dimensions(), (0, 0));
     }
 }

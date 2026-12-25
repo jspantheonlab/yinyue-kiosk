@@ -76,9 +76,9 @@ jobs:
           [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] || { echo "version must look like v1.2.3, got '$TAG'"; exit 1; }
           gh release create "$TAG" --target "$GITHUB_SHA" --title "銀月 $TAG" --notes "Desktop app bundles for Linux (x86-64), Windows (x86-64) and macOS (Apple Silicon), built from $GITHUB_SHA.
           Each archive is split into parts (GitHub allows 2 GB per file): download all parts of one archive, join them, then unpack.
-          - Linux: \`cat Yinyue-linux.tar.zst.part-* > Yinyue-linux.tar.zst && tar --zstd -xf Yinyue-linux.tar.zst\`
-          - macOS: \`cat Yinyue-macos.tar.gz.part-* > Yinyue-macos.tar.gz && tar -xzf Yinyue-macos.tar.gz && xattr -dr com.apple.quarantine Yinyue-macos\`
-          - Windows (cmd): \`copy /b Yinyue-windows.zip.part-aa + Yinyue-windows.zip.part-ab Yinyue-windows.zip\` (list every part), then unzip.
+          - Linux: \`cat Yinyue-linux.tar.zst.part-* > Yinyue-linux.tar.zst && tar --zstd -xf Yinyue-linux.tar.zst\` (run \`Yinyue\` or \`./install-desktop.sh\`)
+          - macOS: \`cat Yinyue-macos.tar.gz.part-* > Yinyue-macos.tar.gz && tar -xzf Yinyue-macos.tar.gz && xattr -dr com.apple.quarantine Yinyue-macos\`, then open \`Yinyue-macos/Yinyue.app\` (or run \`Install-Yinyue.command\`)
+          - Windows (cmd): \`copy /b Yinyue-windows.zip.part-aa + Yinyue-windows.zip.part-ab Yinyue-windows.zip\` (list every part), then unzip and open \`Yinyue.exe\` (or run \`Install-Shortcut.ps1\`).
           See README.txt inside."
       - name: upload the bundles
         run: |

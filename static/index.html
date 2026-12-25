@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Digital Human</title>
+<title>銀月 · Yinyue</title>
 <link rel="icon" href="data:,">
 <style>
   :root { --bg: #0e0f12; --panel: #181a20; --fg: #e8e8ea; --muted: #8a8d96; --accent: #4f8cff; --rec: #e5484d; }
@@ -70,39 +70,55 @@ function idleStatus() { status.textContent = busy ? 'Thinking…' : hf ? 'Hands-
 function unmute() { v.muted = false; v.play().catch(() => {}); } // browsers only allow sound after a user gesture
 
 // Video + voice arrive as one WebRTC stream (idle loop between sentences); the socket carries text and signalling.
-const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-ws.binaryType = 'arraybuffer';
-const pc = new RTCPeerConnection();
-pc.addTransceiver('video', { direction: 'recvonly' });
-pc.addTransceiver('audio', { direction: 'recvonly' });
-pc.ontrack = (e) => { // try with sound (kiosk Chromium allows it); otherwise start muted until the first tap
-  if (v.srcObject === e.streams[0]) return;
-  v.srcObject = e.streams[0]; v.muted = false;
-  v.play().catch(() => { v.muted = true; v.play(); });
-};
-ws.onopen = async () => {
-  status.textContent = 'Hold the mic to talk, or type below';
-  await pc.setLocalDescription(await pc.createOffer());
-  await new Promise((done) => { // send one complete offer (no trickle ICE)
-    pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && done();
-    if (pc.iceGatheringState === 'complete') done(); setTimeout(done, 1500);
-  });
-  ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
-};
-ws.onclose = () => status.textContent = 'Disconnected – reload the page';
-ws.onmessage = (e) => {
-  if (typeof e.data !== 'string') return;
-  const m = JSON.parse(e.data);
-  if (m.type === 'answer') { if (m.alpha) transparent(); return void pc.setRemoteDescription({ type: 'answer', sdp: m.sdp }); }
-  if (m.type === 'speaking') { speaking = m.on; if (speaking) status.textContent = 'Speaking…'; else idleStatus(); return; }
-  if (m.turn !== turn) return; // stale reply from an interrupted turn
-  if (m.type === 'user') add('user', m.text || '(didn’t catch that)');
-  else if (m.type === 'bot') { botEl ??= add('bot', ''); botEl.textContent = (botEl.textContent + m.text).replace(/<\/?think>/g, '').trimStart(); log.scrollTop = log.scrollHeight; }
-  else { busy = false; botEl = null; if (m.type === 'error') status.textContent = 'Error: ' + m.text; else if (!speaking) idleStatus(); }
-};
+let ws = null, pc = null, retryMs = 1000, alphaInit = false;
+function connect() {
+  pc?.close();
+  const s = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  const p = new RTCPeerConnection();
+  ws = s; pc = p;
+  s.binaryType = 'arraybuffer';
+  p.addTransceiver('video', { direction: 'recvonly' });
+  p.addTransceiver('audio', { direction: 'recvonly' });
+  p.ontrack = (e) => { // try with sound (kiosk Chromium allows it); otherwise start muted until the first tap
+    if (v.srcObject === e.streams[0]) return;
+    v.srcObject = e.streams[0]; v.muted = false;
+    v.play().catch(() => { v.muted = true; v.play(); });
+  };
+  s.onopen = async () => {
+    retryMs = 1000;
+    status.textContent = 'Hold the mic to talk, or type below';
+    await p.setLocalDescription(await p.createOffer());
+    await new Promise((done) => { // send one complete offer (no trickle ICE)
+      p.onicegatheringstatechange = () => p.iceGatheringState === 'complete' && done();
+      if (p.iceGatheringState === 'complete') done(); setTimeout(done, 1500);
+    });
+    if (s.readyState === 1) s.send(JSON.stringify({ type: 'offer', sdp: p.localDescription.sdp }));
+  };
+  s.onclose = () => {
+    if (ws !== s) return;
+    busy = false; speaking = false; botEl = null;
+    p.close(); if (pc === p) pc = null;
+    const wait = retryMs; retryMs = Math.min(retryMs * 2, 15000);
+    status.textContent = `Disconnected – reconnecting in ${Math.round(wait / 1000)}s…`;
+    setTimeout(connect, wait);
+  };
+  s.onmessage = (e) => {
+    if (typeof e.data !== 'string') return;
+    const m = JSON.parse(e.data);
+    if (m.type === 'answer') { if (m.alpha) transparent(); return void p.setRemoteDescription({ type: 'answer', sdp: m.sdp }); }
+    if (m.type === 'speaking') { speaking = m.on; if (speaking) status.textContent = 'Speaking…'; else idleStatus(); return; }
+    if (m.turn !== turn) return; // stale reply from an interrupted turn
+    if (m.type === 'user') add('user', m.text || '(didn’t catch that)');
+    else if (m.type === 'bot') { botEl ??= add('bot', ''); botEl.textContent = (botEl.textContent + m.text).replace(/<\/?think>/g, '').trimStart(); log.scrollTop = log.scrollHeight; }
+    else { busy = false; botEl = null; if (m.type === 'error') status.textContent = 'Error: ' + m.text; else if (!speaking) idleStatus(); }
+  };
+}
+connect();
 
 // Transparent avatar: the stream carries the picture on top and its cut-out mask below; recombine them on the GPU.
 function transparent() {
+  if (alphaInit) return;
+  alphaInit = true;
   const c = $('c'), gl = c.getContext('webgl', { premultipliedAlpha: false });
   if (!gl) return; // no WebGL: show the stacked video as is
   const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
@@ -156,7 +172,7 @@ function start() { // new request: everything tagged with an older turn is dropp
 
 $('f').onsubmit = (e) => {
   e.preventDefault();
-  const text = $('t').value.trim(); if (!text || ws.readyState !== 1) return;
+  const text = $('t').value.trim(); if (!text || ws?.readyState !== 1) return;
   start(); add('user', text); $('t').value = ''; status.textContent = 'Thinking…';
   ws.send(JSON.stringify({ type: 'chat', text, turn }));
 };
@@ -174,6 +190,7 @@ async function openMic(onBlock) {
   return { stream, ctx, close() { stream.getTracks().forEach((t) => t.stop()); ctx.close(); } };
 }
 function sendSpeech(blocks) { // [u16 turn][pcm16...]
+  if (ws?.readyState !== 1) return;
   start();
   const n = blocks.reduce((a, b) => a + b.length, 0), pcm = new Int16Array(n + 1);
   pcm[0] = turn; let o = 1;
@@ -181,13 +198,13 @@ function sendSpeech(blocks) { // [u16 turn][pcm16...]
   status.textContent = 'Thinking…'; ws.send(pcm.buffer);
 }
 function bargeIn() { // the server drops the queued speech; the stream returns to the idle loop
-  if (busy || speaking) { turn = (turn + 1) & 0xffff; botEl = null; busy = false; ws.send('{"type":"stop"}'); }
+  if (busy || speaking) { turn = (turn + 1) & 0xffff; botEl = null; busy = false; if (ws?.readyState === 1) ws.send('{"type":"stop"}'); }
 }
 
 // Push-to-talk (also interrupts the avatar).
 let mic = null, chunks = [];
 async function micDown(e) {
-  e.preventDefault(); if (mic || ws.readyState !== 1) return;
+  e.preventDefault(); if (mic || ws?.readyState !== 1) return;
   bargeIn(); unmute(); chunks = [];
   try {
     mic = await openMic((b) => chunks.push(b));

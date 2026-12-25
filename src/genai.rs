@@ -66,16 +66,53 @@ fn ck(s: Status, what: &str) -> Result<()> {
     Ok(())
 }
 
+type CreateFn = unsafe extern "C" fn(*const c_char, *const c_char, usize, *mut *mut c_void, ...) -> Status;
+
+fn create_pipeline(create: CreateFn, what: &str, dir: &str, device: &str, cache_dir: Option<&str>) -> Result<*mut c_void> {
+    let (d, dev) = (CString::new(dir)?, CString::new(device)?);
+    let cache = cache_dir.filter(|s| !s.is_empty());
+    if let Some(c) = cache {
+        let _ = std::fs::create_dir_all(c);
+    }
+    let cache_c = cache.map(CString::new).transpose()?;
+    let hint = crate::env("OV_HINT", "LATENCY");
+    let hint_c = (!hint.is_empty()).then(|| CString::new(hint)).transpose()?;
+    let (k_cache, k_hint) = (c"CACHE_DIR", c"PERFORMANCE_HINT");
+    let mut p = null_mut();
+    if let (Some(c), Some(h)) = (&cache_c, &hint_c) {
+        let s = unsafe { create(d.as_ptr(), dev.as_ptr(), 4, &mut p, k_cache.as_ptr(), c.as_ptr(), k_hint.as_ptr(), h.as_ptr()) };
+        if s == 0 {
+            return Ok(p);
+        }
+        crate::log!("{what} ({device}) with CACHE_DIR + PERFORMANCE_HINT failed (ov_status {s}), retrying");
+        p = null_mut();
+    }
+    if let Some(c) = &cache_c {
+        let s = unsafe { create(d.as_ptr(), dev.as_ptr(), 2, &mut p, k_cache.as_ptr(), c.as_ptr()) };
+        if s == 0 {
+            return Ok(p);
+        }
+        crate::log!("{what} ({device}) with CACHE_DIR failed (ov_status {s}), retrying without properties");
+        p = null_mut();
+    } else if let Some(h) = &hint_c {
+        let s = unsafe { create(d.as_ptr(), dev.as_ptr(), 2, &mut p, k_hint.as_ptr(), h.as_ptr()) };
+        if s == 0 {
+            return Ok(p);
+        }
+        crate::log!("{what} ({device}) with PERFORMANCE_HINT failed (ov_status {s}), retrying without properties");
+        p = null_mut();
+    }
+    ck(unsafe { create(d.as_ptr(), dev.as_ptr(), 0, &mut p) }, what)?;
+    Ok(p)
+}
+
 macro_rules! pipeline {
     ($name:ident, $create:ident, $free:ident) => {
         pub struct $name(*mut c_void);
         unsafe impl Send for $name {} // used from one thread at a time behind a Mutex
         impl $name {
-            pub fn new(dir: &str, device: &str) -> Result<Self> {
-                let (d, dev) = (CString::new(dir)?, CString::new(device)?);
-                let mut p = null_mut();
-                ck(unsafe { $create(d.as_ptr(), dev.as_ptr(), 0, &mut p) }, stringify!($create))?;
-                Ok(Self(p))
+            pub fn new(dir: &str, device: &str, cache_dir: Option<&str>) -> Result<Self> {
+                Ok(Self(create_pipeline($create, stringify!($create), dir, device, cache_dir)?))
             }
         }
         impl Drop for $name {
@@ -93,13 +130,14 @@ pub struct Llm {
 }
 unsafe impl Send for Llm {} // used from one thread at a time behind a Mutex
 impl Llm {
-    pub fn new(dir: &str, device: &str) -> Result<Self> {
+    pub fn new(dir: &str, device: &str, cache_dir: Option<&str>) -> Result<Self> {
         let vlm = std::path::Path::new(dir).join("openvino_vision_embeddings_model.xml").exists();
-        let (d, dev) = (CString::new(dir)?, CString::new(device)?);
-        let mut p = null_mut();
-        let create = if vlm { ov_genai_vlm_pipeline_create } else { ov_genai_llm_pipeline_create };
-        ck(unsafe { create(d.as_ptr(), dev.as_ptr(), 0, &mut p) }, if vlm { "vlm_pipeline_create" } else { "llm_pipeline_create" })?;
-        Ok(Self { p, vlm })
+        let (create, what): (CreateFn, &str) = if vlm {
+            (ov_genai_vlm_pipeline_create, "vlm_pipeline_create")
+        } else {
+            (ov_genai_llm_pipeline_create, "llm_pipeline_create")
+        };
+        Ok(Self { p: create_pipeline(create, what, dir, device, cache_dir)?, vlm })
     }
 }
 impl Drop for Llm {

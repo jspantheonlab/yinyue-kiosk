@@ -7,7 +7,9 @@ use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::Resource;
-use std::sync::OnceLock;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub struct Metrics {
@@ -27,6 +29,17 @@ pub struct Metrics {
 
 static M: OnceLock<Metrics> = OnceLock::new();
 static LOG: OnceLock<SdkLogger> = OnceLock::new();
+static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
+
+/// Tee `telemetry::log` output to `path`, creating parent dirs; ignores errors silently.
+pub fn set_log_file(path: PathBuf) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = LOG_FILE.set(Mutex::new(f));
+    }
+}
 
 pub fn m() -> &'static Metrics {
     M.get_or_init(|| {
@@ -56,9 +69,15 @@ pub fn busy(device: &str, model: &'static str, t: Duration) {
     m().busy.add(t.as_secs_f64(), &[KeyValue::new("device", device.to_string()), KeyValue::new("model", model)]);
 }
 
-/// Print to stderr and, with telemetry on, send as an OTLP log record.
+/// Print to stderr, append to the log file if set, and with telemetry on send as an OTLP log record.
 pub fn log(line: String) {
     eprintln!("{line}");
+    if let Some(f) = LOG_FILE.get() {
+        if let Ok(mut f) = f.lock() {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
     if let Some(l) = LOG.get() {
         let mut r = l.create_log_record();
         r.set_severity_number(Severity::Info);

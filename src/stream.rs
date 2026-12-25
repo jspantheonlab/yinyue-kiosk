@@ -46,10 +46,16 @@ impl Seg {
         self.audio.len().div_ceil(SPF) as u64
     }
 
+    /// Store a pre-cropped lip-sync patch for the next frame of this segment.
+    pub fn push_patch(&self, patch: Patch) {
+        self.patches.lock().unwrap().push(patch);
+    }
+
     /// Store frame `idx` of this segment (a full composited frame), keeping only the face box.
+    #[allow(dead_code)]
     pub fn push(&self, frame: &RgbImage, b: [u32; 4]) {
         let img = image::imageops::crop_imm(frame, b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
-        self.patches.lock().unwrap().push(Patch { x: b[0], y: b[1], img });
+        self.push_patch(Patch { x: b[0], y: b[1], img });
     }
 }
 
@@ -248,6 +254,8 @@ fn media_loop(av: &Avatar, player: &Player, stop: &AtomicBool, send: impl Fn(Vec
     })
 }
 
+static SILENCE: [f32; SPF] = [0.0; SPF];
+
 /// The frame clock shared by every output (WebRTC stream, native window): every 40 ms, `frame(t, patch, pcm)` gets
 /// tick t, the lip-sync patch to paste over loop frame t (None: idle, or the patch is late), and that frame's 1920
 /// samples of 48 kHz audio. Falls back to the plain loop frame when a patch is late rather than stalling the audio.
@@ -260,6 +268,7 @@ pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool)
     let mut late = (0u64, 0u64, None::<u64>); // (segment start, frames shown without lip-sync, first such frame)
     let (mut win, mut slowest, mut lag) = (Instant::now(), Duration::ZERO, Duration::ZERO); // fps log window
     let mut res = Ok(());
+    let mut pcm = [0f32; SPF];
     for t in 0u64.. {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -271,11 +280,16 @@ pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool)
             speaking = seg.is_some();
             on_speaking(speaking);
         }
-        let mut pcm = vec![0f32; SPF];
         let r = if let Some(s) = &seg {
             let k = (t - s.start) as usize;
             let a = &s.audio[(k * SPF).min(s.audio.len())..((k + 1) * SPF).min(s.audio.len())];
-            pcm[..a.len()].copy_from_slice(a);
+            let audio: &[f32] = if a.len() == SPF {
+                a
+            } else {
+                pcm[..a.len()].copy_from_slice(a);
+                pcm[a.len()..].fill(0.0);
+                &pcm
+            };
             let patches = s.patches.lock().unwrap();
             m.frames.add(1, &[opentelemetry::KeyValue::new("lipsync", if patches.len() > k { "ok" } else { "late" })]);
             if patches.get(k).is_none() {
@@ -288,9 +302,9 @@ pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool)
             if k as u64 + 1 == s.frames() && late.0 == s.start && late.1 > 0 {
                 crate::log!("stream: {} of {} frames shown without lip-sync (late), first at frame {}", late.1, s.frames(), late.2.unwrap());
             }
-            frame(t, patches.get(k), &pcm)
+            frame(t, patches.get(k), audio)
         } else {
-            frame(t, None, &pcm)
+            frame(t, None, &SILENCE)
         };
         if let Err(e) = r {
             res = Err(e);
@@ -316,4 +330,27 @@ pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool)
     }
     m.viewers.add(-1, &[]);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seg_push_patch_and_push_crop() {
+        let player = Player::default();
+        let seg = player.schedule(vec![0.25; SPF + 100]);
+        assert_eq!(seg.frames(), 2);
+
+        let direct = RgbImage::from_pixel(12, 16, image::Rgb([1, 2, 3]));
+        seg.push_patch(Patch { x: 5, y: 7, img: direct });
+        let full = RgbImage::from_pixel(40, 40, image::Rgb([9, 8, 7]));
+        seg.push(&full, [10, 12, 22, 28]);
+
+        let patches = seg.patches.lock().unwrap();
+        assert_eq!(patches.len(), 2);
+        assert_eq!((patches[0].x, patches[0].y, patches[0].img.dimensions()), (5, 7, (12, 16)));
+        assert_eq!((patches[1].x, patches[1].y, patches[1].img.dimensions()), (10, 12, (12, 16)));
+        assert_eq!(*patches[1].img.get_pixel(0, 0), image::Rgb([9, 8, 7]));
+    }
 }

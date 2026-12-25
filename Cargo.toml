@@ -12,7 +12,7 @@ cpal = "0.18.2"
 env_logger = "0.11.12"
 futures-channel = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
-gpui = "0.2.2"
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 hound = "3.5.1"
 image = "0.25.10"
 openh264 = "0.9"
