@@ -1,14 +1,21 @@
 //! Voice Activity Detection for hands-free mode: neural Silero VAD v5 (1.2 MB ONNX loaded via OpenVINO)
 //! with automatic fallback to adaptive energy-RMS VAD when `models/silero_vad.onnx` is absent.
+#[cfg(not(target_os = "ios"))]
 use crate::ov;
+#[cfg(not(target_os = "ios"))]
 use anyhow::Result;
+#[cfg(not(target_os = "ios"))]
 use openvino::{ElementType, Shape, Tensor};
 use std::collections::VecDeque;
+#[cfg(not(target_os = "ios"))]
 use std::path::Path;
 
 pub const BLOCK: usize = 128; // 8 ms at 16 kHz (matches web AudioWorklet block size)
+#[cfg(not(target_os = "ios"))]
 const SILERO_WIN: usize = 512; // 32 ms at 16 kHz (4 blocks)
+#[cfg(not(target_os = "ios"))]
 const SILERO_CTX: usize = 64; // 4 ms context prefix required by Silero VAD v5
+#[cfg(not(target_os = "ios"))]
 const SILERO_STATE: usize = 2 * 1 * 128;
 
 // Utterance framing in 8 ms blocks:
@@ -21,9 +28,13 @@ const RMS_START: usize = 19; // 150 ms
 const RMS_END: usize = 88; // 700 ms
 
 // Neural Silero thresholds (32 ms windows -> faster, cleaner endpointing):
+#[cfg(not(target_os = "ios"))]
 const NEURAL_START: usize = 3; // 96 ms of speech starts utterance
+#[cfg(not(target_os = "ios"))]
 const NEURAL_END: usize = 13; // 416 ms of silence ends utterance (~280 ms faster than RMS!)
+#[cfg(not(target_os = "ios"))]
 const NEURAL_THRESH: f32 = 0.5;
+#[cfg(not(target_os = "ios"))]
 const NEURAL_NEG_THRESH: f32 = 0.35; // hysteresis prevents mid-word dropouts
 
 pub enum VadOut {
@@ -32,6 +43,7 @@ pub enum VadOut {
     TooShort,
 }
 
+#[cfg(not(target_os = "ios"))]
 struct Silero {
     req: ov::InferRequest,
     _model: ov::CompiledModel,
@@ -43,6 +55,7 @@ struct Silero {
     last_speech: bool,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl Silero {
     fn load(path: &str, cache_dir: Option<&str>) -> Result<Self> {
         let core = ov::Core::new()?;
@@ -97,6 +110,7 @@ impl Silero {
 }
 
 pub struct Vad {
+    #[cfg(not(target_os = "ios"))]
     silero: Option<Silero>,
     floor: f32,
     on: bool,
@@ -115,6 +129,7 @@ impl Default for Vad {
 impl Vad {
     pub fn energy_only() -> Self {
         Self {
+            #[cfg(not(target_os = "ios"))]
             silero: None,
             floor: 0.003,
             on: false,
@@ -126,26 +141,36 @@ impl Vad {
     }
 
     /// Try loading Silero VAD v5 from `VAD_MODEL` (default `models/silero_vad.xml`);
-    /// falls back cleanly to adaptive energy-RMS VAD if absent or disabled (`VAD_MODEL=""`).
-    pub fn auto(cache_dir: Option<&str>) -> Self {
-        let path = crate::env("VAD_MODEL", "models/silero_vad.xml");
-        if path.is_empty() || !Path::new(&path).is_file() {
-            return Self::energy_only();
-        }
-        match Silero::load(&path, cache_dir) {
-            Ok(s) => {
-                crate::log!("vad: Silero VAD v5 loaded ({path})");
-                Self { silero: Some(s), ..Self::energy_only() }
+    /// falls back cleanly to adaptive energy-RMS VAD if absent, disabled (`VAD_MODEL=""`), or on iOS.
+    pub fn auto(_cache_dir: Option<&str>) -> Self {
+        #[cfg(not(target_os = "ios"))]
+        {
+            let path = crate::env("VAD_MODEL", "models/silero_vad.xml");
+            if path.is_empty() || !Path::new(&path).is_file() {
+                return Self::energy_only();
             }
-            Err(e) => {
-                crate::log!("vad: Silero load failed ({e:#}); falling back to energy RMS");
-                Self::energy_only()
+            match Silero::load(&path, _cache_dir) {
+                Ok(s) => {
+                    crate::log!("vad: Silero VAD v5 loaded ({path})");
+                    return Self { silero: Some(s), ..Self::energy_only() };
+                }
+                Err(e) => {
+                    crate::log!("vad: Silero load failed ({e:#}); falling back to energy RMS");
+                }
             }
         }
+        Self::energy_only()
     }
 
     pub fn is_neural(&self) -> bool {
-        self.silero.is_some()
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.silero.is_some()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            false
+        }
     }
 
     pub fn reset(&mut self) {
@@ -154,18 +179,21 @@ impl Vad {
         self.silent = 0;
         self.pre.clear();
         self.buf.clear();
+        #[cfg(not(target_os = "ios"))]
         if let Some(s) = &mut self.silero {
             s.reset();
         }
     }
 
     pub fn push(&mut self, b: &[f32; BLOCK]) -> Option<VadOut> {
+        #[cfg(not(target_os = "ios"))]
         if self.silero.is_some() {
             return self.push_neural(b);
         }
         self.push_rms(b)
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn push_neural(&mut self, b: &[f32; BLOCK]) -> Option<VadOut> {
         if !self.on {
             self.pre.push_back(*b);
@@ -275,6 +303,7 @@ mod tests {
         assert_eq!(out.len(), 2);
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn silero_vad_scores_silence_vs_real_speech() {
         if !Path::new("models/silero_vad.xml").is_file() || !Path::new("assets/question_zh.wav").is_file() {

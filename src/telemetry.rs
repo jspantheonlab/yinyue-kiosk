@@ -1,17 +1,26 @@
 //! OpenTelemetry over OTLP/HTTP: metrics, traces (one trace per turn) and logs. On only when OTEL_EXPORTER_OTLP_ENDPOINT
 //! is set (e.g. http://127.0.0.1:4318 for the LGTM stack, deploy/lgtm.sh); otherwise every instrument is a no-op.
+//! On standalone iOS builds, provides local stderr + file logging with zero OpenTelemetry dependencies.
+#[cfg(not(target_os = "ios"))]
 use opentelemetry::logs::{LogRecord, Logger, LoggerProvider, Severity};
+#[cfg(not(target_os = "ios"))]
 use opentelemetry::metrics::{Counter, Gauge, Histogram, UpDownCounter};
+#[cfg(not(target_os = "ios"))]
 use opentelemetry::{global, KeyValue};
+#[cfg(not(target_os = "ios"))]
 use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
+#[cfg(not(target_os = "ios"))]
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+#[cfg(not(target_os = "ios"))]
 use opentelemetry_sdk::trace::SdkTracerProvider;
+#[cfg(not(target_os = "ios"))]
 use opentelemetry_sdk::Resource;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(not(target_os = "ios"))]
 pub struct Metrics {
     pub fps: Gauge<f64>,
     pub frame_time: Histogram<f64>,
@@ -27,7 +36,9 @@ pub struct Metrics {
     npu_mem: Gauge<u64>,
 }
 
+#[cfg(not(target_os = "ios"))]
 static M: OnceLock<Metrics> = OnceLock::new();
+#[cfg(not(target_os = "ios"))]
 static LOG: OnceLock<SdkLogger> = OnceLock::new();
 static LOG_FILE: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
 
@@ -41,6 +52,7 @@ pub fn set_log_file(path: PathBuf) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 pub fn m() -> &'static Metrics {
     M.get_or_init(|| {
         let m = global::meter("avatar");
@@ -65,9 +77,13 @@ pub fn m() -> &'static Metrics {
 }
 
 /// Seconds spent in one inference on `device` for `model` (NPU utilisation comes from this: the kernel exposes no busy counter).
+#[cfg(not(target_os = "ios"))]
 pub fn busy(device: &str, model: &'static str, t: Duration) {
     m().busy.add(t.as_secs_f64(), &[KeyValue::new("device", device.to_string()), KeyValue::new("model", model)]);
 }
+
+#[cfg(target_os = "ios")]
+pub fn busy(_device: &str, _model: &'static str, _t: Duration) {}
 
 /// Print to stderr, append to the log file if set, and with telemetry on send as an OTLP log record.
 pub fn log(line: String) {
@@ -78,6 +94,7 @@ pub fn log(line: String) {
             let _ = f.flush();
         }
     }
+    #[cfg(not(target_os = "ios"))]
     if let Some(l) = LOG.get() {
         let mut r = l.create_log_record();
         r.set_severity_number(Severity::Info);
@@ -92,8 +109,10 @@ macro_rules! log {
 }
 
 /// Providers to flush on exit.
+#[cfg(not(target_os = "ios"))]
 pub struct Guard(SdkMeterProvider, SdkTracerProvider, SdkLoggerProvider);
 
+#[cfg(not(target_os = "ios"))]
 impl Drop for Guard {
     fn drop(&mut self) {
         let _ = self.0.shutdown();
@@ -102,6 +121,10 @@ impl Drop for Guard {
     }
 }
 
+#[cfg(target_os = "ios")]
+pub struct Guard;
+
+#[cfg(not(target_os = "ios"))]
 pub fn init() -> anyhow::Result<Option<Guard>> {
     if std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_err() {
         return Ok(None);
@@ -130,4 +153,9 @@ pub fn init() -> anyhow::Result<Option<Guard>> {
         }
     });
     Ok(Some(Guard(mp, tp, lp)))
+}
+
+#[cfg(target_os = "ios")]
+pub fn init() -> anyhow::Result<Option<Guard>> {
+    Ok(None)
 }

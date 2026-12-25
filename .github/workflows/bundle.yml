@@ -1,7 +1,8 @@
-# Package the desktop app for Linux, Windows and macOS (Apple Silicon): deploy/fetch.sh + deploy/package.sh.
+# Package the app for Linux, Windows, macOS (Apple Silicon), and iOS (iPhone 15 Pro Max & iPhone Duo).
 # Run it from the Actions tab (artifacts kept 7 days). To publish a release: run it with a version (e.g. v0.2.0), or push a
-# tag v*. The release is made only after all three bundles have built, so a failed build never leaves a partial release.
-# A bundle is ~4 GB, over the 2 GB limit per release file, so archives are split into parts: <archive>.part-aa, -ab, ...
+# tag v*. The release is made only after all four bundles have built, so a failed build never leaves a partial release.
+# Desktop bundles are ~4 GB, over the 2 GB limit per release file, so they are split into parts: <archive>.part-aa, -ab, ...
+# The standalone iOS .ipa (~110 MB, with one-tap offline model download on first launch) is uploaded as a single file.
 name: bundle
 on:
   push:
@@ -25,6 +26,7 @@ jobs:
           - { os: linux, runner: ubuntu-24.04, archive: Yinyue-linux.tar.zst }
           - { os: windows, runner: ubuntu-24.04, archive: Yinyue-windows.zip }
           - { os: macos, runner: macos-15, archive: Yinyue-macos.tar.gz }
+          - { os: ios, runner: macos-15, archive: Yinyue-ios.ipa }
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -37,25 +39,34 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'windows' && 'x86_64-pc-windows-gnu' || '' }}
+          targets: ${{ matrix.os == 'windows' && 'x86_64-pc-windows-gnu' || (matrix.os == 'ios' && 'aarch64-apple-ios' || '') }}
       - name: system packages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq libasound2-dev libssl-dev libwayland-client0 libxkbcommon0 libxcb1 libvulkan1 \
+          sudo apt-get install -yq libasound2-dev libssl-dev libwayland-client0 libxkbcommon0 libxcb1 libvulkan1 ocl-icd-libopencl1 \
             zstd zip ${{ matrix.os == 'windows' && 'mingw-w64' || '' }}
       - name: fetch models and OpenVINO
+        if: matrix.os != 'ios'
         run: deploy/fetch.sh ${{ matrix.os }}
-      - name: package
+      - name: fetch iOS Wav2Lip weights
+        if: matrix.os == 'ios'
+        run: deploy/fetch.sh ios --w2l-only
+      - name: package desktop
+        if: matrix.os != 'ios'
         run: deploy/package.sh ${{ matrix.os }}
-      - name: split into parts
+      - name: package iOS .ipa
+        if: matrix.os == 'ios'
+        run: deploy/package-ios.sh --target device --release --no-sign --ipa
+      - name: split desktop archives into parts
+        if: matrix.os != 'ios'
         run: |
           rm -rf dist/Yinyue-${{ matrix.os }} target
           cd dist && split -b 1900m ${{ matrix.archive }} ${{ matrix.archive }}.part- && rm ${{ matrix.archive }} && ls -la
       - uses: actions/upload-artifact@v5
         with:
           name: Yinyue-${{ matrix.os }}
-          path: dist/${{ matrix.archive }}.part-*
+          path: ${{ matrix.os == 'ios' && 'dist/Yinyue-ios.ipa' || format('dist/{0}.part-*', matrix.archive) }}
           compression-level: 0
           retention-days: 7
 
@@ -73,15 +84,16 @@ jobs:
       - name: create the release
         run: |
           [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] || { echo "version must look like v1.2.3, got '$TAG'"; exit 1; }
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "銀月 $TAG" --notes "Desktop app bundles for Linux (x86-64), Windows (x86-64) and macOS (Apple Silicon), built from $GITHUB_SHA.
-          Each archive is split into parts (GitHub allows 2 GB per file): download all parts of one archive, join them, then unpack.
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "銀月 $TAG" --notes "App bundles for Linux (x86-64), Windows (x86-64), macOS (Apple Silicon), and iOS (iPhone 15 Pro Max & iPhone Duo), built from $GITHUB_SHA.
+          Desktop archives are split into parts (GitHub allows 2 GB per file): download all parts of one archive, join them, then unpack.
           - Linux: \`cat Yinyue-linux.tar.zst.part-* > Yinyue-linux.tar.zst && tar --zstd -xf Yinyue-linux.tar.zst\` (run \`Yinyue\` or \`./install-desktop.sh\`)
           - macOS: \`cat Yinyue-macos.tar.gz.part-* > Yinyue-macos.tar.gz && tar -xzf Yinyue-macos.tar.gz && xattr -dr com.apple.quarantine Yinyue-macos\`, then open \`Yinyue-macos/Yinyue.app\` (or run \`Install-Yinyue.command\`)
           - Windows (cmd): \`copy /b Yinyue-windows.zip.part-aa + Yinyue-windows.zip.part-ab Yinyue-windows.zip\` (list every part), then unzip and open \`Yinyue.exe\` (or run \`Install-Shortcut.ps1\`).
+          - iOS: sign & install \`Yinyue-ios.ipa\` via Xcode / AltStore / Sideloadly (entitlements in \`ios/Yinyue.entitlements\`), then tap **Download Offline Models** once on Wi-Fi on the Preflight screen to run 100% offline on Apple Metal GPU.
           See README.txt inside."
       - name: upload the bundles
         run: |
-          for os in linux windows macos; do   # one at a time: ~4 GB each
+          for os in linux windows macos ios; do   # one at a time
             gh run download "$GITHUB_RUN_ID" -n "Yinyue-$os" -D parts
             gh release upload "$TAG" parts/*
             rm -rf parts

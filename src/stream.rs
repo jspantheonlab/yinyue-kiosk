@@ -1,24 +1,37 @@
-//! WebRTC output: one continuous 25 fps H.264 + Opus stream per visitor.
+//! Real-time 25 fps audio/video frame clock shared by the WebRTC stream (desktop) and native Rune window (desktop + iOS).
 //! A single frame clock drives everything: frame `t` shows avatar loop frame `t % len`; a speech segment is
 //! scheduled to start at some future frame, lip-synced against exactly the loop frames it will be shown on,
 //! and its audio is sent on the same clock (1920 samples at 48 kHz per frame), so picture, loop and sound stay aligned.
-use crate::lipsync::{Avatar, FPS};
+#[cfg(not(target_os = "ios"))]
+use crate::lipsync::Avatar;
+use crate::lipsync::FPS;
 use anyhow::Result;
 use image::RgbImage;
+#[cfg(not(target_os = "ios"))]
 use rtc::interceptor::Registry;
+#[cfg(not(target_os = "ios"))]
 use rtc::media::Sample;
+#[cfg(not(target_os = "ios"))]
 use rtc::media_stream::MediaStreamTrack;
+#[cfg(not(target_os = "ios"))]
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+#[cfg(not(target_os = "ios"))]
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
+#[cfg(not(target_os = "ios"))]
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+#[cfg(not(target_os = "ios"))]
 use rtc::peer_connection::sdp::RTCSessionDescription;
+#[cfg(not(target_os = "ios"))]
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(not(target_os = "ios"))]
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+#[cfg(not(target_os = "ios"))]
 use webrtc::media_stream::track_local::TrackLocal;
+#[cfg(not(target_os = "ios"))]
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState, RTCPeerConnectionState};
 
 pub const SR: u32 = 48_000;
@@ -96,12 +109,14 @@ impl Player {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[derive(Clone)]
 struct Events {
     gathered: tokio::sync::watch::Sender<bool>,
     connected: tokio::sync::watch::Sender<Option<bool>>, // Some(true) connected, Some(false) gone
 }
 
+#[cfg(not(target_os = "ios"))]
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Events {
     async fn on_ice_gathering_state_change(&self, s: RTCIceGatheringState) {
@@ -120,11 +135,13 @@ impl PeerConnectionEventHandler for Events {
 }
 
 /// A live WebRTC session; dropping it stops the media thread and closes the connection.
+#[cfg(not(target_os = "ios"))]
 pub struct Peer {
     pc: Arc<dyn PeerConnection>,
     stop: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl Drop for Peer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -133,6 +150,7 @@ impl Drop for Peer {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn codec(kind: RtpCodecKind) -> RTCRtpCodecParameters {
     let (mime, rate, ch, fmtp, pt) = match kind {
         RtpCodecKind::Audio => (MIME_TYPE_OPUS, 48_000, 2, "minptime=10;useinbandfec=1", 111),
@@ -145,6 +163,7 @@ fn codec(kind: RtpCodecKind) -> RTCRtpCodecParameters {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn track(kind: RtpCodecKind, ssrc: u32) -> Result<Arc<TrackLocalStaticSample>> {
     let enc = RTCRtpEncodingParameters {
         rtp_coding_parameters: RTCRtpCodingParameters { ssrc: Some(ssrc), ..Default::default() },
@@ -158,6 +177,7 @@ fn track(kind: RtpCodecKind, ssrc: u32) -> Result<Arc<TrackLocalStaticSample>> {
 
 /// Answer the browser's offer (non-trickle: the answer carries all our candidates) and start streaming once connected.
 /// `on_speaking` is called from the media thread when speech starts/stops being shown.
+#[cfg(not(target_os = "ios"))]
 pub async fn answer(offer: RTCSessionDescription, av: Arc<Avatar>, player: Arc<Player>, on_speaking: impl Fn(bool) + Send + 'static) -> Result<(Peer, RTCSessionDescription)> {
     let mut me = MediaEngine::default();
     me.register_codec(codec(RtpCodecKind::Audio), RtpCodecKind::Audio)?;
@@ -217,6 +237,7 @@ pub async fn answer(offer: RTCSessionDescription, av: Arc<Avatar>, player: Arc<P
 }
 
 /// Real-time loop: every 40 ms compose frame t, encode it plus 2x20 ms of Opus, send.
+#[cfg(not(target_os = "ios"))]
 fn media_loop(av: &Avatar, player: &Player, stop: &AtomicBool, send: impl Fn(Vec<u8>, [Vec<u8>; 2]), on_speaking: impl Fn(bool)) -> Result<()> {
     use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, UsageType};
     use openh264::formats::{RgbSliceU8, YUVBuffer};
@@ -262,8 +283,11 @@ static SILENCE: [f32; SPF] = [0.0; SPF];
 pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool), mut frame: impl FnMut(u64, Option<&Patch>, &[f32]) -> Result<()>) -> Result<()> {
     let mut t0 = Instant::now();
     let mut speaking = false;
+    #[cfg(not(target_os = "ios"))]
     let m = crate::telemetry::m();
+    #[cfg(not(target_os = "ios"))]
     let stream_id = [opentelemetry::KeyValue::new("stream", format!("{:x}", t0.elapsed().as_nanos() as u32 ^ std::process::id()))];
+    #[cfg(not(target_os = "ios"))]
     m.viewers.add(1, &[]);
     let mut late = (0u64, 0u64, None::<u64>); // (segment start, frames shown without lip-sync, first such frame)
     let (mut win, mut slowest, mut lag) = (Instant::now(), Duration::ZERO, Duration::ZERO); // fps log window
@@ -291,6 +315,7 @@ pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool)
                 &pcm
             };
             let patches = s.patches.lock().unwrap();
+            #[cfg(not(target_os = "ios"))]
             m.frames.add(1, &[opentelemetry::KeyValue::new("lipsync", if patches.len() > k { "ok" } else { "late" })]);
             if patches.get(k).is_none() {
                 if late.0 != s.start {
@@ -311,6 +336,7 @@ pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool)
             break;
         }
         slowest = slowest.max(work.elapsed());
+        #[cfg(not(target_os = "ios"))]
         m.frame_time.record(work.elapsed().as_secs_f64() * 1000.0, &[]);
         let behind = Instant::now().saturating_duration_since(t0 + FRAME * (t + 1) as u32);
         lag = lag.max(behind);
@@ -318,8 +344,11 @@ pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool)
             t0 += behind; // fell behind (CPU starved): carry on from now instead of bursting frames to catch up
         }
         if (t + 1) % (10 * FPS as u64) == 0 {
-            m.fps.record((10 * FPS) as f64 / win.elapsed().as_secs_f64(), &stream_id);
-            m.behind.record(lag.as_secs_f64() * 1000.0, &stream_id);
+            #[cfg(not(target_os = "ios"))]
+            {
+                m.fps.record((10 * FPS) as f64 / win.elapsed().as_secs_f64(), &stream_id);
+                m.behind.record(lag.as_secs_f64() * 1000.0, &stream_id);
+            }
             crate::log!("stream: {:.1} fps, slowest frame {} ms, {} ms behind the clock", (10 * FPS) as f32 / win.elapsed().as_secs_f32(), slowest.as_millis(), lag.as_millis());
             (win, slowest, lag) = (Instant::now(), Duration::ZERO, Duration::ZERO);
         }
@@ -328,6 +357,7 @@ pub fn clock_loop(player: &Player, stop: &AtomicBool, on_speaking: impl Fn(bool)
             std::thread::sleep(d);
         }
     }
+    #[cfg(not(target_os = "ios"))]
     m.viewers.add(-1, &[]);
     res
 }

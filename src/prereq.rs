@@ -4,8 +4,12 @@
 //! external service / model-hub reachability probes.
 use crate::bundle;
 use cpal::traits::{DeviceTrait, HostTrait};
-use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "ios"))]
+use std::net::{IpAddr, TcpListener, UdpSocket};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+#[cfg(not(target_os = "ios"))]
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,9 +131,13 @@ pub fn category_counts(checks: &[Check], category: Category) -> (usize, usize, u
     (ok, warn, fail)
 }
 
+#[cfg(not(target_os = "ios"))]
 const MIN_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+#[cfg(target_os = "ios")]
+const MIN_RAM_BYTES: u64 = 6 * 1024 * 1024 * 1024; // 8 GB on iPhone 15 Pro Max / iPhone Duo
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
+#[cfg(any(not(target_os = "ios"), test))]
 fn match_device(target: &str, available: &[String]) -> Option<String> {
     if let Some(d) = available.iter().find(|a| a.eq_ignore_ascii_case(target)) {
         return Some(d.clone());
@@ -142,6 +150,7 @@ fn match_device(target: &str, available: &[String]) -> Option<String> {
 
 /// Resolve a requested OpenVINO device (`"AUTO"`, empty, exact match, or prefix like `"GPU"` -> `"GPU.0"`),
 /// falling back gracefully to the best available device in `prefer` (or `"CPU"`) with a warning string.
+#[cfg(any(not(target_os = "ios"), test))]
 pub fn resolve_device(requested: &str, available: &[String], prefer: &[&str]) -> (String, Option<String>) {
     let req = requested.trim();
     let best = || -> String {
@@ -180,6 +189,7 @@ fn probe_writable_dir(dir: &Path) -> bool {
     }
 }
 
+#[cfg(any(not(target_os = "ios"), test))]
 fn parse_endpoint(url: &str, allow_https: bool) -> Result<(String, u16), String> {
     let (default_port, rest) = if let Some(r) = url.strip_prefix("http://") {
         (80u16, r)
@@ -240,6 +250,7 @@ fn probe_tcp(host: &str, port: u16, timeout: Duration) -> Result<u128, String> {
     Err(last_err.map_or_else(|| "connection failed".into(), |e| e.to_string()))
 }
 
+#[cfg(any(not(target_os = "ios"), test))]
 fn check_endpoint(name: &'static str, env_var: &'static str, url: &str, required: bool, allow_https: bool) -> Check {
     let fail_status = if required { Status::Fail } else { Status::Warn };
     match parse_endpoint(url.trim(), allow_https) {
@@ -274,6 +285,7 @@ fn check_endpoint(name: &'static str, env_var: &'static str, url: &str, required
 }
 
 /// Non-blocking best-effort LAN IP lookup (UDP `connect` sends zero packets).
+#[cfg(not(target_os = "ios"))]
 fn local_lan_ip() -> Option<IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
@@ -281,6 +293,7 @@ fn local_lan_ip() -> Option<IpAddr> {
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn check_w2l(xml_path: &str) -> Check {
     let xml = Path::new(xml_path);
     let bin = xml.with_extension("bin");
@@ -304,6 +317,7 @@ fn check_w2l(xml_path: &str) -> Check {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn check_llm(dir_path: &str) -> Check {
     let dir = Path::new(dir_path);
     if dir.is_dir() && (non_empty_file(&dir.join("openvino_model.xml")) || non_empty_file(&dir.join("openvino_language_model.xml"))) {
@@ -319,6 +333,7 @@ fn check_llm(dir_path: &str) -> Check {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn default_asr_model() -> String {
     if let Ok(v) = std::env::var("ASR_MODEL") {
         if !v.trim().is_empty() {
@@ -332,6 +347,7 @@ fn default_asr_model() -> String {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn check_asr(dir_path: &str) -> Check {
     let asr_url = crate::env("ASR_URL", "");
     if !asr_url.trim().is_empty() {
@@ -382,6 +398,7 @@ fn check_asr(dir_path: &str) -> Check {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn check_vad() -> Check {
     let path = crate::env("VAD_MODEL", "models/silero_vad.xml");
     if path.trim().is_empty() {
@@ -489,6 +506,7 @@ fn check_voice_ref(wav_path: &str) -> Vec<String> {
     missing
 }
 
+#[cfg(not(target_os = "ios"))]
 fn check_tts_model(dir_path: &str, voice_wav: &str) -> Check {
     let dir = Path::new(dir_path);
     let has_xml = dir.is_dir()
@@ -580,18 +598,309 @@ fn system_ram_bytes() -> Option<u64> {
     (ok != 0 && st.ull_total_phys > 0).then_some(st.ull_total_phys)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(target_os = "ios")]
+fn system_ram_bytes() -> Option<u64> {
+    let mut mem: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `hw.memsize` is a standard Darwin sysctl returning a 64-bit byte count.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut mem as *mut u64).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && mem > 0).then_some(mem)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
 fn system_ram_bytes() -> Option<u64> {
     None
 }
 
-/// Run all startup prerequisite checks for `avatar` and compute the resolved OpenVINO device plan.
+/// Run all startup prerequisite checks for `avatar` and compute the resolved inference device plan.
+#[allow(dead_code)]
 pub fn run(avatar: &str) -> Report {
     run_streaming(avatar, Options::default(), |_| {})
 }
 
+/// Standalone 100% offline iOS preflight checks (iPhone 15 Pro Max / iPhone Duo):
+/// checks Apple Metal GPU, RAM, CoreAudio, writable `Documents/models/`, bundled/downloaded
+/// Wav2Lip + Qwen3 + Qwen3-TTS + Whisper-tiny weights, and model-hub reachability if any weight is missing.
+#[cfg(target_os = "ios")]
+pub fn run_streaming(avatar: &str, _opts: Options, mut on_check: impl FnMut(&Check)) -> Report {
+    let mut checks = Vec::new();
+    let mut push = |c: Check| {
+        on_check(&c);
+        checks.push(c);
+    };
+
+    // ==================== 1. HARDWARE ====================
+    let dev = crate::metal::metal_device();
+    let dev_name = if dev.is_metal() {
+        push(Check {
+            category: Category::Hardware,
+            name: "Apple Metal GPU",
+            status: Status::Ok,
+            detail: "Metal GPU ready (Wav2Lip + Qwen3 + Qwen3-TTS + Whisper)".into(),
+            hint: None,
+        });
+        "Metal".to_string()
+    } else {
+        push(Check {
+            category: Category::Hardware,
+            name: "Apple Metal GPU",
+            status: Status::Warn,
+            detail: "iOS Simulator CPU fallback (slow; run on physical iPhone for Metal GPU)".into(),
+            hint: Some("Deploy to iPhone 15 Pro Max or iPhone Duo for full Metal acceleration".into()),
+        });
+        "CPU".to_string()
+    };
+
+    match system_ram_bytes() {
+        Some(bytes) => {
+            let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            if bytes < MIN_RAM_BYTES {
+                push(Check {
+                    category: Category::Hardware,
+                    name: "Device RAM",
+                    status: Status::Warn,
+                    detail: format!("{gb:.1} GB (8 GB recommended for full offline stack)"),
+                    hint: Some("Close background apps if iOS terminates the process under memory pressure".into()),
+                });
+            } else {
+                push(Check {
+                    category: Category::Hardware,
+                    name: "Device RAM",
+                    status: Status::Ok,
+                    detail: format!("{gb:.1} GB unified memory"),
+                    hint: None,
+                });
+            }
+        }
+        None => push(Check {
+            category: Category::Hardware,
+            name: "Device RAM",
+            status: Status::Warn,
+            detail: "unable to query hw.memsize".into(),
+            hint: None,
+        }),
+    }
+
+    let host = cpal::default_host();
+    match host.default_output_device().and_then(|d| d.default_output_config().ok().map(|c| (d, c))) {
+        Some((dev, cfg)) => {
+            let name = dev.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "iPhone Speaker".into());
+            push(Check {
+                category: Category::Hardware,
+                name: "Audio output",
+                status: Status::Ok,
+                detail: format!("{name} ({} Hz, {} ch)", cfg.sample_rate(), cfg.channels()),
+                hint: None,
+            });
+        }
+        None => push(Check {
+            category: Category::Hardware,
+            name: "Audio output",
+            status: Status::Warn,
+            detail: "audio output unavailable; running silent".into(),
+            hint: None,
+        }),
+    }
+    match host.default_input_device().and_then(|d| d.default_input_config().ok().map(|c| (d, c))) {
+        Some((dev, cfg)) => {
+            let name = dev.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "iPhone Microphone".into());
+            push(Check {
+                category: Category::Hardware,
+                name: "Audio input",
+                status: Status::Ok,
+                detail: format!("{name} ({} Hz, {} ch)", cfg.sample_rate(), cfg.channels()),
+                hint: None,
+            });
+        }
+        None => push(Check {
+            category: Category::Hardware,
+            name: "Audio input",
+            status: Status::Warn,
+            detail: "microphone unavailable; type messages or grant permission".into(),
+            hint: Some("Settings > Privacy & Security > Microphone > 銀月".into()),
+        }),
+    }
+
+    let models_dir = bundle::data_dir().join("models");
+    if probe_writable_dir(&models_dir) {
+        push(Check {
+            category: Category::Hardware,
+            name: "Model storage",
+            status: Status::Ok,
+            detail: "Documents/models (Files.app & Finder File Sharing enabled)".into(),
+            hint: None,
+        });
+    } else {
+        push(Check {
+            category: Category::Hardware,
+            name: "Model storage",
+            status: Status::Fail,
+            detail: format!("{} is not writable", models_dir.display()),
+            hint: Some("Check available iPhone storage space (~3.5 GB free recommended)".into()),
+        });
+    }
+
+    // ==================== 2. MODELS & ASSETS ====================
+    let w2l = bundle::resolve_model_path(&crate::env("METAL_W2L_MODEL", crate::metal_lipsync::DEFAULT_W2L_SAFETENSORS));
+    if non_empty_file(&w2l) {
+        push(Check {
+            category: Category::Models,
+            name: "Wav2Lip model",
+            status: Status::Ok,
+            detail: format!("Metal FP16 safetensors ({})", w2l.file_name().unwrap_or_default().to_string_lossy()),
+            hint: None,
+        });
+    } else {
+        push(Check {
+            category: Category::Models,
+            name: "Wav2Lip model",
+            status: Status::Fail,
+            detail: "missing models/wav2lip_gan.safetensors (70 MB)".into(),
+            hint: Some("Tap 'Download Offline Models' below to fetch it".into()),
+        });
+    }
+
+    let gguf = bundle::resolve_model_path(&crate::env("METAL_LLM_MODEL", crate::metal::DEFAULT_LLM_GGUF));
+    let tok = bundle::resolve_model_path(&crate::env("METAL_LLM_TOKENIZER", crate::metal::DEFAULT_LLM_TOKENIZER));
+    if non_empty_file(&gguf) && non_empty_file(&tok) {
+        push(Check {
+            category: Category::Models,
+            name: "LLM model",
+            status: Status::Ok,
+            detail: "Qwen3-1.7B Q4_K_M (on-device Metal)".into(),
+            hint: None,
+        });
+    } else {
+        push(Check {
+            category: Category::Models,
+            name: "LLM model",
+            status: Status::Fail,
+            detail: "missing Qwen3-1.7B-Q4_K_M.gguf or tokenizer (~1.1 GB)".into(),
+            hint: Some("Tap 'Download Offline Models' below or copy via iOS Files / Finder".into()),
+        });
+    }
+
+    let asr_dir = bundle::resolve_model_path(&crate::env("METAL_ASR_MODEL", crate::metal_asr::DEFAULT_WHISPER_DIR));
+    if non_empty_file(&asr_dir.join("model.safetensors"))
+        && non_empty_file(&asr_dir.join("config.json"))
+        && non_empty_file(&asr_dir.join("tokenizer.json"))
+    {
+        push(Check {
+            category: Category::Models,
+            name: "ASR model",
+            status: Status::Ok,
+            detail: "Whisper-tiny multilingual (on-device Metal)".into(),
+            hint: None,
+        });
+    } else {
+        push(Check {
+            category: Category::Models,
+            name: "ASR model",
+            status: Status::Fail,
+            detail: "missing models/whisper-tiny weights (~151 MB)".into(),
+            hint: Some("Tap 'Download Offline Models' below".into()),
+        });
+    }
+
+    let tts_dir = bundle::resolve_model_path(&crate::env("METAL_TTS_MODEL", crate::metal::DEFAULT_TTS_DIR));
+    let voice_wav = crate::env("VOICE", "assets/voice/ref.wav");
+    let missing_ref = check_voice_ref(&voice_wav);
+    if !non_empty_file(&tts_dir.join("model.safetensors")) || !non_empty_file(&tts_dir.join("speech_tokenizer/model.safetensors")) {
+        push(Check {
+            category: Category::Models,
+            name: "Voice / TTS",
+            status: Status::Fail,
+            detail: "missing Qwen3-TTS-12Hz-0.6B-Base weights (~1.8 GB)".into(),
+            hint: Some("Tap 'Download Offline Models' below".into()),
+        });
+    } else if !missing_ref.is_empty() {
+        push(Check {
+            category: Category::Models,
+            name: "Voice / TTS",
+            status: Status::Fail,
+            detail: format!("missing voice reference: {}", missing_ref.join(", ")),
+            hint: Some("Rebuild iOS bundle with assets/voice/ref.wav + ref.txt".into()),
+        });
+    } else {
+        push(Check {
+            category: Category::Models,
+            name: "Voice / TTS",
+            status: Status::Ok,
+            detail: "Qwen3-TTS 0.6B voice clone (on-device Metal)".into(),
+            hint: None,
+        });
+    }
+
+    push(check_avatar(avatar));
+
+    let knowledge = crate::env("KNOWLEDGE", "assets/knowledge/fanren.md");
+    if knowledge.trim().is_empty() {
+        push(Check { category: Category::Models, name: "Knowledge pack", status: Status::Ok, detail: "disabled".into(), hint: None });
+    } else if non_empty_file(Path::new(&knowledge)) {
+        push(Check { category: Category::Models, name: "Knowledge pack", status: Status::Ok, detail: knowledge, hint: None });
+    } else {
+        push(Check {
+            category: Category::Models,
+            name: "Knowledge pack",
+            status: Status::Warn,
+            detail: format!("missing {knowledge}; continuing without knowledge pack"),
+            hint: None,
+        });
+    }
+
+    // ==================== 3. CONNECTIONS ====================
+    let missing_mb = crate::ios_models::missing_approx_mb();
+    if missing_mb > 0 {
+        match probe_tcp("huggingface.co", 443, PROBE_TIMEOUT) {
+            Ok(ms) => push(Check {
+                category: Category::Connections,
+                name: "Model hub",
+                status: Status::Ok,
+                detail: format!("huggingface.co reachable ({ms} ms) — ~{missing_mb} MB to download"),
+                hint: Some("Tap 'Download Offline Models' below on Wi-Fi (one-time setup)".into()),
+            }),
+            Err(e) => push(Check {
+                category: Category::Connections,
+                name: "Model hub",
+                status: Status::Warn,
+                detail: format!("huggingface.co unreachable ({e})"),
+                hint: Some("Connect to Wi-Fi or transfer models/ over USB via Finder File Sharing".into()),
+            }),
+        }
+    } else {
+        push(Check {
+            category: Category::Connections,
+            name: "Offline mode",
+            status: Status::Ok,
+            detail: "100% standalone on-device (no internet or server required)".into(),
+            hint: None,
+        });
+    }
+
+    Report {
+        checks,
+        devices: Devices {
+            available: vec![dev_name.clone()],
+            ov: dev_name.clone(),
+            llm: dev_name.clone(),
+            asr: dev_name,
+            sr: None,
+            cache_dir: None,
+        },
+    }
+}
+
 /// Run all startup prerequisite checks, invoking `on_check` as each Hardware, Models & Assets,
 /// and Connections check completes so the UI can stream live progress on the Preflight screen.
+#[cfg(not(target_os = "ios"))]
 pub fn run_streaming(avatar: &str, opts: Options, mut on_check: impl FnMut(&Check)) -> Report {
     let mut checks = Vec::new();
     let mut push = |c: Check| {
@@ -1147,6 +1456,7 @@ mod tests {
         assert_eq!(category_counts(&r.checks, Category::Connections), (0, 0, 1));
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn endpoint_parsing_and_tcp_probe() {
         assert_eq!(parse_endpoint("http://127.0.0.1:8080/v1/chat", false).unwrap(), ("127.0.0.1".into(), 8080));
@@ -1172,6 +1482,7 @@ mod tests {
         assert_eq!(warn.status, Status::Warn);
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn missing_model_and_avatar_detection() {
         let d = tmp_dir("missing");

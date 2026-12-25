@@ -1,12 +1,15 @@
-//! Wav2Lip on OpenVINO: avatar image or loop clip + streaming mel -> composited RGB frames.
+//! Wav2Lip lip-sync engine (OpenVINO on desktop, pure-Rust Candle Metal on iOS):
+//! avatar image or loop clip + streaming mel -> composited RGB frames.
 use crate::mel::{frame_start, MelCol, MelStream};
+#[cfg(not(target_os = "ios"))]
 use crate::ov;
 use anyhow::{Context, Result};
 use image::{imageops, GenericImageView, RgbImage};
+#[cfg(not(target_os = "ios"))]
 use openvino::{ElementType, Shape, Tensor};
 
 pub const FPS: usize = 25;
-const S: usize = 96;
+pub const S: usize = 96;
 const BATCH: usize = 8;
 
 /// A still image or a looping clip (frames kept JPEG-encoded: ~17 MB for 12 s of 720x960 instead of ~600 MB raw).
@@ -115,10 +118,12 @@ impl Avatar {
     /// RGB stream frame of loop frame `i` (wraps). With alpha, the strip below the picture holds the mask at half size:
     /// its top half on the left, its bottom half on the right. Decoded once, on first use, and shared by every visitor
     /// (shortcut: ~12 MB per 2K frame, 1.5 GB for 124 frames; decode per frame instead if avatars get much longer).
+    #[allow(dead_code)]
     pub fn canvas(&self, i: usize) -> &[u8] {
         &self.canvas.get_or_init(|| self.build_canvas().expect("avatar frames must decode"))[i % self.frames.len()]
     }
 
+    #[allow(dead_code)]
     fn build_canvas(&self) -> Result<Vec<Vec<u8>>> {
         let n = self.frames.len();
         let per = n.div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -134,6 +139,7 @@ impl Avatar {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     fn compose(&self, i: usize) -> Result<Vec<u8>> {
         let (w, h) = self.pic_size();
         let img = image::load_from_memory(&self.frames[i])?.to_rgb8();
@@ -155,6 +161,7 @@ impl Avatar {
         Ok(buf)
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn frame(&self, i: usize) -> Result<(RgbImage, [u32; 4])> {
         let (w, h) = self.pic_size();
         let pic = self.canvas(i)[..(w * h * 3) as usize].to_vec();
@@ -163,6 +170,7 @@ impl Avatar {
 }
 
 /// Wav2Lip face input from an already-cropped face image, 6x96x96 CHW: masked face BGR + reference face BGR, /255.
+#[cfg(not(target_os = "ios"))]
 fn face_in_crop(crop: &RgbImage, dst: &mut [f32]) {
     let face = imageops::resize(crop, S as u32, S as u32, imageops::FilterType::Triangle);
     dst.fill(0.0);
@@ -178,6 +186,7 @@ fn face_in_crop(crop: &RgbImage, dst: &mut [f32]) {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 struct Sr {
     req: ov::InferRequest,
     _model: ov::CompiledModel,
@@ -185,6 +194,7 @@ struct Sr {
     lo: Tensor,
 }
 
+#[cfg(not(target_os = "ios"))]
 pub struct Engine {
     req: ov::InferRequest,
     _model: ov::CompiledModel,
@@ -196,9 +206,34 @@ pub struct Engine {
     device: String,
 }
 
+#[cfg(target_os = "ios")]
+pub struct Engine(crate::metal_lipsync::MetalWav2Lip);
+
+#[cfg(target_os = "ios")]
+impl Engine {
+    pub fn new(safetensors_path: &str, _device: &str, _sr: Option<(&str, &str)>, _cache_dir: Option<&str>) -> Result<Self> {
+        Ok(Self(crate::metal_lipsync::MetalWav2Lip::new(safetensors_path)?))
+    }
+
+    pub fn has_sr(&self) -> bool {
+        false
+    }
+
+    pub fn device_name(&self) -> &'static str {
+        self.0.device_name()
+    }
+
+    fn infer_crops(&mut self, faces: &[&RgbImage], mels: &[&[MelCol]]) -> Result<Vec<RgbImage>> {
+        self.0.infer_crops(faces, mels)
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 const SR_TOP: usize = 40; // upscale rows 40..96 only: the blend below starts at 45% of the face
+#[cfg(not(target_os = "ios"))]
 const SR_X: usize = 4;
 
+#[cfg(not(target_os = "ios"))]
 impl Engine {
     /// `sr`: optional (esrgan_x4.xml, device); the upscaler is skipped with a warning if it can't be compiled.
     pub fn new(xml: &str, device: &str, sr: Option<(&str, &str)>, cache_dir: Option<&str>) -> Result<Self> {
@@ -316,7 +351,9 @@ impl Engine {
             })
             .collect())
     }
+}
 
+impl Engine {
     /// Blend the generated lower face onto the cropped face box with an elliptical mouth/chin mask
     /// (preserving native 2K cheeks & side hair) and gentle per-frame seam color harmonization.
     fn composite_crop(face: &RgbImage, mouth: &RgbImage) -> RgbImage {
@@ -464,6 +501,7 @@ impl Lipsync {
     }
 
     /// Render every frame whose mel window is available (full frames, for the offline `render` CLI).
+    #[cfg(not(target_os = "ios"))]
     pub fn drain(&mut self, eng: &mut Engine, av: &Avatar, last: bool) -> Result<Vec<(usize, RgbImage)>> {
         let start = self.start;
         self.drain_patches(eng, av, last)?
@@ -549,6 +587,7 @@ mod tests {
             }
         }
         // Verify real default avatar canvas encodes through OpenH264 YUVBuffer without panicking
+        #[cfg(not(target_os = "ios"))]
         if std::path::Path::new("assets/fox9.json").is_file() {
             let av = Avatar::load("assets/fox9.json").unwrap();
             let (cw, ch) = av.canvas_size();

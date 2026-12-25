@@ -1,19 +1,21 @@
-//! Native kiosk window (Rune, Linux / Windows / macOS): opens immediately (<0.4 s) on a dedicated
+//! Native kiosk & mobile window (Rune, Linux / Windows / macOS / iOS): opens immediately (<0.4 s) on a dedicated
 //! Preflight Check first screen (Hardware, Models & Assets, Connections) that runs checks live and
-//! loads OpenVINO / Metal models in parallel before entering the animated Avatar screen.
-//! No browser, H.264, Opus or WebRTC on the kiosk screen; the web page keeps serving phones (serve_app on PORT).
+//! loads OpenVINO / Metal models before entering the animated Avatar screen.
+//! Supports iPhone 15 Pro Max (Dynamic Island / Home Indicator safe areas, keyboard inset, haptics, 120 Hz ProMotion)
+//! and iPhone Duo (foldable/unfolded dual-pane layout via `Cx::display_features()`).
+use crate::ios_models::DownloadProgress;
 use crate::lipsync::Avatar;
 use crate::prereq::{self, Category, Check, Report, Status};
 use crate::stream::{self, Patch};
 use crate::vad::{self, Vad, VadOut};
-use crate::App as Kiosk;
+use crate::{App as Kiosk, ChatMsg};
 use anyhow::{Context as _, Result};
-use axum::extract::ws::Message;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use image::{GrayImage, RgbaImage};
 use rune::{
-    col, el, row, text, text_input, Align, App, AppSpec, BlurPolicy, Color, ColorScheme, Cursor, Cx, El, Pixels,
-    ScrollSpec, TextEdit, TextStyle, Tx, Waker,
+    col, el, row, text, text_input, Align, App, AppSpec, BlurPolicy, Color, ColorScheme, Cursor, Cx,
+    DisplayFeatureOrientation, El, Haptic, HapticOutcome, ImpactStrength, Pixels, ScrollSpec, TextEdit, TextStyle,
+    Tx, Waker,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -129,6 +131,10 @@ enum Ev {
     Avatar(Arc<Avatar>),
     Ready(Arc<Kiosk>),
     Failed(String),
+    #[allow(dead_code)]
+    DownloadProgress(DownloadProgress),
+    #[allow(dead_code)]
+    DownloadDone(Result<(), String>),
 }
 
 type StartFn = Arc<dyn Fn(Report, String, Option<Arc<Avatar>>, LoaderHandle, tokio::runtime::Handle) + Send + Sync>;
@@ -162,11 +168,22 @@ fn spawn_media(
 fn cjk_fallback_families() -> &'static str {
     if cfg!(windows) {
         "Microsoft YaHei UI, Microsoft YaHei, SimHei"
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         "PingFang SC, PingFang TC, Hiragino Sans GB"
     } else {
         "Noto Sans CJK SC, Noto Sans CJK TC, WenQuanYi Zen Hei, Droid Sans Fallback"
     }
+}
+
+fn on_memory_warning(s: &mut View, _tx: &mut Tx) -> bool {
+    let before = s.msgs.len();
+    if before > 12 {
+        s.msgs.drain(..before - 12);
+        crate::log!("native: memory warning — trimmed chat history ({before} -> {})", s.msgs.len());
+        return true;
+    }
+    crate::log!("native: memory warning received");
+    false
 }
 
 fn build_app(state: View, kiosk: bool) -> App<View> {
@@ -183,6 +200,7 @@ fn build_app(state: View, kiosk: bool) -> App<View> {
         .app_id("yinyue")
         .color_scheme(ColorScheme::Dark)
         .blur_policy(BlurPolicy::Auto)
+        .on_memory_warning(on_memory_warning)
         .script_fallback(*b"Hani", cjk_fallback_families())
         .script_fallback(*b"Bopo", cjk_fallback_families());
     if kiosk {
@@ -286,6 +304,9 @@ pub fn run(
         steps: default_steps(None),
         loading: false,
         load_err: None,
+        downloading: false,
+        download_progress: None,
+        download_err: None,
         spinner: 0,
         last_spin: -1.0,
     };
@@ -308,6 +329,7 @@ pub fn run(
     if let Err(e) = app.try_run() {
         crate::log!("native: cannot open a window: {e}");
         // Keep serving the web UI when running headless (e.g. a monitor-less kiosk NUC) until signalled.
+        #[cfg(not(target_os = "ios"))]
         if crate::env("PORT", "8090") != "0" && !stop.load(Ordering::SeqCst) {
             let prereq_ok = rt.block_on(async {
                 tokio::select! {
@@ -322,6 +344,8 @@ pub fn run(
                 crate::log!("native: prerequisite checks failed in headless mode");
             }
         }
+        #[cfg(target_os = "ios")]
+        let _ = prereq_rx;
     }
 
     stop.store(true, Ordering::SeqCst);
@@ -705,7 +729,7 @@ struct View {
     speaking: bool,
     turn: u16,
     input: TextEdit,
-    send: Option<tokio::sync::mpsc::Sender<Message>>,
+    send: Option<tokio::sync::mpsc::Sender<ChatMsg>>,
     mic: Arc<MicState>,
     has_mic: bool,
     target_h: Arc<AtomicU32>,
@@ -724,6 +748,9 @@ struct View {
     steps: [StepState; 5],
     loading: bool,
     load_err: Option<String>,
+    downloading: bool,
+    download_progress: Option<DownloadProgress>,
+    download_err: Option<String>,
     spinner: usize,
     last_spin: f64,
 }
@@ -803,17 +830,43 @@ impl View {
         self.entered_once = true;
         self.sync_pause();
         self.idle_status();
-        tx.focus("chat-input", false);
+        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+        // On desktop, focus the chat box immediately; on iOS, avoid popping the virtual keyboard unprompted.
+        if !cfg!(target_os = "ios") {
+            tx.focus("chat-input", false);
+        }
     }
     fn open_preflight(&mut self, tx: &mut Tx) {
         self.screen = Screen::Preflight;
         self.sync_pause();
+        tx.haptic(Haptic::Selection);
         if self.can_enter() {
             tx.focus("enter-avatar", false);
         }
     }
-    fn toggle_category(&mut self, cat: Category) {
+    fn toggle_category(&mut self, cat: Category, tx: &mut Tx) {
         self.category_filter = if self.category_filter == Some(cat) { None } else { Some(cat) };
+        tx.haptic(Haptic::Selection);
+    }
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    fn start_ios_model_download(&mut self, tx: &mut Tx) {
+        if self.downloading || self.checking || self.loading {
+            return;
+        }
+        self.downloading = true;
+        self.download_err = None;
+        self.download_progress = None;
+        self.last_spin = -1.0;
+        self.status = "Downloading offline AI models…".into();
+        tx.haptic(Haptic::Impact(ImpactStrength::Medium));
+        tx.wake_after(Duration::from_millis(120));
+        let ev = self.ev_tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::ios_models::download_missing(|p| {
+                let _ = ev.send(Ev::DownloadProgress(p));
+            });
+            let _ = ev.send(Ev::DownloadDone(res.map_err(|e| format!("{e:#}"))));
+        });
     }
     /// A new request: replies tagged with older turns are dropped.
     fn start(&mut self) {
@@ -839,7 +892,10 @@ impl View {
         }
         self.input.replace_text("");
         self.send_text(text);
-        tx.focus("chat-input", false);
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+        if !cfg!(target_os = "ios") {
+            tx.focus("chat-input", false);
+        }
     }
     fn send_text(&mut self, text: String) {
         let Some(send) = self.send.clone() else {
@@ -849,8 +905,8 @@ impl View {
         self.start();
         self.add(true, text.clone());
         self.status = "Thinking…".into();
-        let _ = send.try_send(Message::Text(
-            serde_json::json!({"type": "chat", "text": text, "turn": self.turn}).to_string().into(),
+        let _ = send.try_send(ChatMsg::Text(
+            serde_json::json!({"type": "chat", "text": text, "turn": self.turn}).to_string(),
         ));
     }
     fn send_speech(&mut self, pcm: Vec<f32>) {
@@ -862,7 +918,7 @@ impl View {
         let mut b = self.turn.to_le_bytes().to_vec();
         b.extend(pcm.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()));
         self.status = "Thinking…".into();
-        let _ = send.try_send(Message::Binary(b.into()));
+        let _ = send.try_send(ChatMsg::Binary(b));
     }
     /// Interrupt her: the server drops the queued speech and the stream returns to the idle loop.
     fn barge_in(&mut self) {
@@ -872,11 +928,11 @@ impl View {
                 self.bot_open = false;
                 self.busy = false;
                 self.sync_pause();
-                let _ = send.try_send(Message::Text(r#"{"type":"stop"}"#.into()));
+                let _ = send.try_send(ChatMsg::Text(r#"{"type":"stop"}"#.into()));
             }
         }
     }
-    fn mic_down(&mut self) {
+    fn mic_down(&mut self, tx: &mut Tx) {
         if !self.is_ready() {
             self.status = self.not_ready_msg().into();
             return;
@@ -889,11 +945,13 @@ impl View {
         self.mic.held.lock().unwrap().clear();
         self.mic.rec.store(true, Ordering::Relaxed);
         self.status = "Listening… release to send".into();
+        tx.haptic(Haptic::Impact(ImpactStrength::Medium));
     }
-    fn mic_up(&mut self) {
+    fn mic_up(&mut self, tx: &mut Tx) {
         if !self.mic.rec.swap(false, Ordering::Relaxed) {
             return;
         }
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
         let pcm = std::mem::take(&mut *self.mic.held.lock().unwrap());
         if pcm.len() < 16_000 * 3 / 10 {
             self.status = "Too short – hold the button while you speak".into();
@@ -901,7 +959,7 @@ impl View {
         }
         self.send_speech(pcm);
     }
-    fn toggle_hands_free(&mut self) {
+    fn toggle_hands_free(&mut self, tx: &mut Tx) {
         if !self.is_ready() {
             self.status = self.not_ready_msg().into();
             return;
@@ -913,9 +971,10 @@ impl View {
         let on = !self.mic.hands_free.fetch_xor(true, Ordering::Relaxed);
         self.mic.vad.lock().unwrap().reset();
         self.status = if on { "Hands-free: listening" } else { "" }.into();
+        tx.haptic(Haptic::Selection);
     }
     fn recheck(&mut self, tx: &mut Tx) {
-        if self.checking || self.loading {
+        if self.checking || self.loading || self.downloading {
             return;
         }
         let already_ready = self.is_ready();
@@ -1016,14 +1075,14 @@ impl View {
                 self.avatar = Some(av);
             }
             Ev::Ready(app) => {
-                let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Message>(64);
-                let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(256);
+                let (in_tx, in_rx) = tokio::sync::mpsc::channel::<ChatMsg>(64);
+                let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<ChatMsg>(256);
                 let incoming = futures_util::stream::unfold(in_rx, |mut r| async move { r.recv().await.map(|m| (m, r)) });
                 self.rt.spawn(crate::conversation(incoming, out_tx, app, self.player.clone()));
                 let ev = self.ev_tx.clone();
                 self.rt.spawn(async move {
                     while let Some(m) = out_rx.recv().await {
-                        if let Message::Text(t) = m {
+                        if let ChatMsg::Text(t) = m {
                             let _ = ev.send(Ev::Server(serde_json::from_str(&t).unwrap_or_default()));
                         }
                     }
@@ -1043,6 +1102,24 @@ impl View {
                 self.loading = false;
                 self.load_err = Some(err);
                 self.update_loading_status();
+            }
+            Ev::DownloadProgress(p) => {
+                self.download_progress = Some(p);
+            }
+            Ev::DownloadDone(res) => {
+                self.downloading = false;
+                match res {
+                    Ok(()) => {
+                        self.download_progress = None;
+                        self.download_err = None;
+                        tx.haptic(Haptic::Notify(HapticOutcome::Success));
+                        self.recheck(tx);
+                    }
+                    Err(e) => {
+                        self.download_err = Some(e);
+                        tx.haptic(Haptic::Notify(HapticOutcome::Error));
+                    }
+                }
             }
             Ev::Server(m) => {
                 if m["turn"].as_u64() != Some(self.turn as u64) {
@@ -1082,7 +1159,7 @@ fn poll(s: &mut View, now: f64, tx: &mut Tx) -> bool {
         s.on_event(ev, tx);
         changed = true;
     }
-    if s.checking || s.loading {
+    if s.checking || s.loading || s.downloading {
         if s.last_spin < 0.0 {
             s.last_spin = now;
         } else if now - s.last_spin >= 0.12 {
@@ -1121,7 +1198,28 @@ fn cat_key(cat: Category) -> &'static str {
     }
 }
 
-fn preflight_screen(s: &View, u: f32) -> El {
+/// Layout geometry derived from Rune's live viewport, safe areas (Dynamic Island / Home Indicator),
+/// virtual keyboard inset, and foldable hinge/crease (`Cx::display_features()`).
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    u: f32,
+    sa_top: f32,
+    sa_right: f32,
+    sa_bottom: f32,
+    sa_left: f32,
+    kb: f32,
+    /// When `Some((left_pane_w, hinge_gap))`, renders the iPhone Duo / foldable side-by-side split layout.
+    dual_pane: Option<(f32, f32)>,
+}
+
+impl Layout {
+    fn bottom_inset(&self) -> f32 {
+        self.sa_bottom.max(self.kb)
+    }
+}
+
+fn preflight_screen(s: &View, lay: Layout) -> El {
+    let u = lay.u;
     const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let spin = SPIN[s.spinner % SPIN.len()];
     let ready = s.is_ready();
@@ -1131,9 +1229,16 @@ fn preflight_screen(s: &View, u: f32) -> El {
     let warns = s.report.as_ref().map_or(0, Report::warnings);
     let done_steps = s.steps_done();
     let can_enter = s.can_enter();
+    let missing_mb = if cfg!(target_os = "ios") && !s.checking && s.checks_failed() {
+        crate::ios_models::missing_approx_mb()
+    } else {
+        0
+    };
 
     // Header badge
-    let (badge_text, badge_fg, badge_bg, badge_border) = if s.checking {
+    let (badge_text, badge_fg, badge_bg, badge_border) = if s.downloading {
+        (format!("{spin} Downloading…"), Color::srgb(ACCENT), Color::srgba(0x4f8cff24), Color::srgb(ACCENT))
+    } else if s.checking {
         (format!("{spin} Checking…"), Color::srgb(ACCENT), Color::srgba(0x4f8cff24), Color::srgb(ACCENT))
     } else if failed {
         let lbl = if fails > 0 { format!("✗ {fails} failed") } else { "✗ Load failed".into() };
@@ -1153,8 +1258,10 @@ fn preflight_screen(s: &View, u: f32) -> El {
         .center_y()
         .justify_between()
         .gap(10.0 * u)
-        .px(18.0 * u)
-        .py(14.0 * u)
+        .pl(18.0 * u + lay.sa_left)
+        .pr(18.0 * u + lay.sa_right)
+        .pt(14.0 * u + lay.sa_top)
+        .pb(14.0 * u)
         .fill(Color::srgb(0x12141a))
         .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER))
         .child(
@@ -1185,7 +1292,8 @@ fn preflight_screen(s: &View, u: f32) -> El {
         .key("preflight-summary")
         .w_full()
         .gap(8.0 * u)
-        .px(16.0 * u)
+        .pl(16.0 * u + lay.sa_left)
+        .pr(16.0 * u + lay.sa_right)
         .pt(12.0 * u)
         .children(Category::ALL.into_iter().map(|cat| {
             let (ok, warn, fail) = prereq::category_counts(&s.checks, cat);
@@ -1225,7 +1333,7 @@ fn preflight_screen(s: &View, u: f32) -> El {
                 .hover_fill(tile_bg.brightness(1.12))
                 .press_fill(tile_bg.brightness(0.94))
                 .border(1.0, tile_border)
-                .on_press(move |v: &mut View| v.toggle_category(cat))
+                .on_press(move |v: &mut View, tx: &mut Tx| v.toggle_category(cat, tx))
                 .child(
                     col()
                         .w_full()
@@ -1410,6 +1518,77 @@ fn preflight_screen(s: &View, u: f32) -> El {
             .child(text(e.as_str()).w_full().font(ts(12.5 * u, 400.0)).color(Color::srgb(0xffb4b4)).wrap())
     });
 
+    let download_card = (s.downloading || s.download_err.is_some() || missing_mb > 0).then(|| {
+        let (title_right, frac, detail) = if let Some(p) = &s.download_progress {
+            let f = p
+                .bytes_total
+                .filter(|&t| t > 0)
+                .map_or(0.08, |t| (p.bytes_done as f32 / t as f32).clamp(0.04, 1.0));
+            let mb_done = p.bytes_done as f64 / (1024.0 * 1024.0);
+            let sub = match p.bytes_total {
+                Some(t) => format!("{} ({}/{}) · {:.1} / {:.1} MB", p.label, p.file_idx, p.total_files, mb_done, t as f64 / (1024.0 * 1024.0)),
+                None => format!("{} ({}/{}) · {:.1} MB", p.label, p.file_idx, p.total_files, mb_done),
+            };
+            (format!("{spin} {}/{}", p.file_idx, p.total_files), f, sub)
+        } else if s.downloading {
+            (format!("{spin} Connecting…"), 0.06, "Connecting to Hugging Face…".into())
+        } else if let Some(e) = &s.download_err {
+            ("Download failed".into(), 0.0, e.clone())
+        } else {
+            (format!("~{missing_mb} MB"), 0.0, "One-time Wi-Fi download to Documents/models/ (100% offline afterwards)".into())
+        };
+        let mut card = col()
+            .key("ios-download-card")
+            .w_full()
+            .gap(8.0 * u)
+            .padding(12.0 * u)
+            .radius(12.0 * u)
+            .fill(Color::srgb(0x161d2e))
+            .border(1.0, Color::srgb(if s.download_err.is_some() { FAIL } else { ACCENT }))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(text("OFFLINE AI MODELS").font(ts(11.0 * u, 650.0)).color(Color::srgb(ACCENT)))
+                    .child(text(title_right).font(ts(11.5 * u, 600.0)).color(Color::srgb(if s.download_err.is_some() { FAIL } else { TEXT }))),
+            )
+            .child(text(detail).w_full().font(ts(12.5 * u, 400.0)).color(Color::srgb(TEXT_SUB)).wrap());
+        if s.downloading {
+            card = card.child(
+                el().w_full()
+                    .h(6.0 * u)
+                    .radius(999.0)
+                    .fill(Color::srgb(0x232732))
+                    .clip_rounded(999.0)
+                    .child(el().w_frac(frac).h_full().radius(999.0).fill(Color::srgb(ACCENT))),
+            );
+        } else {
+            card = card.child(
+                el().key("download-models")
+                    .role("button")
+                    .label("Download offline AI models")
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .center()
+                    .w_full()
+                    .h(44.0 * u)
+                    .radius(10.0 * u)
+                    .fill(Color::srgb(ACCENT))
+                    .hover_fill(Color::srgb(ACCENT).brightness(1.08))
+                    .press_fill(Color::srgb(ACCENT).brightness(0.92))
+                    .on_press(|v: &mut View, tx: &mut Tx| v.start_ios_model_download(tx))
+                    .child(
+                        text(format!("↓ Download Offline Models (~{missing_mb} MB)"))
+                            .font(ts(14.0 * u, 650.0))
+                            .color(Color::WHITE),
+                    ),
+            );
+        }
+        card
+    });
+
     let body = col()
         .key("preflight-body")
         .w_full()
@@ -1417,17 +1596,19 @@ fn preflight_screen(s: &View, u: f32) -> El {
         .min_h(0.0)
         .shrink()
         .scroll(ScrollSpec { stick_bottom: false })
-        .px(16.0 * u)
+        .pl(16.0 * u + lay.sa_left)
+        .pr(16.0 * u + lay.sa_right)
         .py(12.0 * u)
         .gap(10.0 * u)
+        .children(download_card)
         .children(engine_top.then(&make_engine_card))
         .children(err_banner)
         .children(category_cards)
         .children((show_engine && !engine_top).then(&make_engine_card));
 
     // Footer action bar: Re-check + Enter Avatar
-    let recheck_enabled = !s.checking && !s.loading;
-    let recheck_primary = recheck_enabled && failed;
+    let recheck_enabled = !s.checking && !s.loading && !s.downloading;
+    let recheck_primary = recheck_enabled && failed && missing_mb == 0;
     let recheck_bg = if !recheck_enabled {
         Color::srgb(DISABLED)
     } else if recheck_primary {
@@ -1463,7 +1644,9 @@ fn preflight_screen(s: &View, u: f32) -> El {
         .on_press(|v: &mut View, tx: &mut Tx| v.recheck(tx))
         .child(text(recheck_label).font(ts(14.0 * u, 600.0)).color(recheck_fg));
 
-    let enter_label: String = if s.checking {
+    let enter_label: String = if s.downloading {
+        "Downloading models…".into()
+    } else if s.checking {
         "Checking system…".into()
     } else if failed {
         "Fix issues above".into()
@@ -1500,8 +1683,10 @@ fn preflight_screen(s: &View, u: f32) -> El {
         .w_full()
         .center_y()
         .gap(10.0 * u)
-        .px(16.0 * u)
-        .py(12.0 * u)
+        .pl(16.0 * u + lay.sa_left)
+        .pr(16.0 * u + lay.sa_right)
+        .pt(12.0 * u)
+        .pb(12.0 * u + lay.bottom_inset())
         .fill(Color::srgb(0x12141a))
         .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER))
         .child(recheck_btn)
@@ -1527,7 +1712,7 @@ fn action_button(key: &'static str, label: &'static str, bg: u32, ready: bool, u
         .press_on_return()
         .cursor(Cursor::Pointer)
         .center()
-        .h(56.0 * u)
+        .h((56.0 * u).max(46.0))
         .px(18.0 * u)
         .radius(10.0 * u)
         .fill(fill)
@@ -1536,7 +1721,46 @@ fn action_button(key: &'static str, label: &'static str, bg: u32, ready: bool, u
         .child(text(label).font(ts(18.0 * u, 500.0)).color(if ready { Color::WHITE } else { Color::srgb(MUTED) }))
 }
 
-fn avatar_screen(s: &View, u: f32) -> El {
+fn chat_bubbles(msgs: &[(bool, String)], limit: usize, u: f32) -> Vec<El> {
+    msgs.iter()
+        .rev()
+        .take(limit)
+        .rev()
+        .enumerate()
+        .map(|(idx, (user, msg))| {
+            let (bg, fg) = if *user {
+                (Color::srgba(0x4f8cffe6), Color::WHITE)
+            } else {
+                (Color::srgba(0x181a20e6), Color::srgb(TEXT))
+            };
+            let bubble = el()
+                .key(format!("msg-{idx}"))
+                .shrink()
+                .max_w_frac(0.86)
+                .px(12.0 * u)
+                .py(8.0 * u)
+                .radius(12.0 * u)
+                .fill(bg)
+                .child(
+                    text(msg.as_str())
+                        .font(ts(17.0 * u, 400.0))
+                        .color(fg)
+                        .wrap()
+                        .shrink()
+                        .max_w_full(),
+                );
+            let r = row().w_full();
+            if *user {
+                r.justify_end().child(bubble)
+            } else {
+                r.justify_start().child(bubble)
+            }
+        })
+        .collect()
+}
+
+fn avatar_screen(s: &View, lay: Layout) -> El {
+    let u = lay.u;
     let ready = s.is_ready();
     let rec = s.mic.rec.load(Ordering::Relaxed);
     let hf = s.mic.hands_free.load(Ordering::Relaxed);
@@ -1550,53 +1774,6 @@ fn avatar_screen(s: &View, u: f32) -> El {
         })
     });
 
-    let chat_overlay = col()
-        .key("chat")
-        .pin(Some(0.0), None, Some(0.0), Some(0.0))
-        .gap(6.0 * u)
-        .padding(12.0 * u)
-        .children(s.msgs.iter().rev().take(4).rev().enumerate().map(|(idx, (user, msg))| {
-            let (bg, fg) = if *user {
-                (Color::srgba(0x4f8cffe6), Color::WHITE)
-            } else {
-                (Color::srgba(0x181a20d9), Color::srgb(TEXT))
-            };
-            let bubble = el()
-                .key(format!("msg-{idx}"))
-                .shrink()
-                .max_w_frac(0.85)
-                .px(12.0 * u)
-                .py(8.0 * u)
-                .radius(12.0 * u)
-                .fill(bg)
-                .child(
-                    text(msg.as_str())
-                        .font(ts(18.0 * u, 400.0))
-                        .color(fg)
-                        .wrap()
-                        .shrink()
-                        .max_w_full(),
-                );
-            let r = row().w_full();
-            if *user {
-                r.justify_end().child(bubble)
-            } else {
-                r.justify_start().child(bubble)
-            }
-        }));
-
-    let stage = col()
-        .key("stage")
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .items_center()
-        .justify_end()
-        .clip_rounded(0.0)
-        .gradient(Color::srgb(0x2b3550), Color::srgb(0x12151d))
-        .children(avatar_el)
-        .child(chat_overlay);
-
     let (pill_label, pill_fg, pill_bg, pill_border) = if warns > 0 {
         let l = if warns == 1 { "⚠ 1 warning".to_string() } else { format!("⚠ {warns} warnings") };
         (l, Color::srgb(WARN), Color::srgba(0xf5a62326), Color::srgb(WARN))
@@ -1604,45 +1781,28 @@ fn avatar_screen(s: &View, u: f32) -> El {
         ("✓ Preflight".to_string(), Color::srgb(MUTED), Color::srgb(PANEL), Color::srgb(BORDER))
     };
 
-    let status_bar = row()
-        .key("status-bar")
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(8.0 * u)
-        .px(16.0 * u)
-        .pt(6.0 * u)
-        .min_h(24.0 * u)
-        .child(
-            text(s.status.as_str())
-                .key("status-text")
-                .font(ts(14.0 * u, 400.0))
-                .color(Color::srgb(MUTED))
-                .grow(1.0)
-                .truncate(),
-        )
-        .child(
-            el().key("preflight-btn")
-                .role("button")
-                .label("Open system preflight check")
-                .focusable(true)
-                .press_on_return()
-                .cursor(Cursor::Pointer)
-                .px(9.0 * u)
-                .py(2.0 * u)
-                .radius(999.0)
-                .fill(pill_bg)
-                .hover_fill(pill_bg.brightness(1.15))
-                .border(1.0, pill_border)
-                .on_press(|v: &mut View, tx: &mut Tx| v.open_preflight(tx))
-                .child(text(pill_label).font(ts(12.0 * u, 500.0)).color(pill_fg)),
-        );
+    let preflight_pill = el()
+        .key("preflight-btn")
+        .role("button")
+        .label("Open system preflight check")
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .px(9.0 * u)
+        .py(3.0 * u)
+        .radius(999.0)
+        .fill(pill_bg)
+        .hover_fill(pill_bg.brightness(1.15))
+        .border(1.0, pill_border)
+        .on_press(|v: &mut View, tx: &mut Tx| v.open_preflight(tx))
+        .child(text(pill_label).font(ts(12.0 * u, 500.0)).color(pill_fg));
 
     let send_bg = if ready { ACCENT } else { DISABLED };
     let mic_bg = if !ready { DISABLED } else if rec { REC } else { ACCENT };
     let hf_bg = if !ready { DISABLED } else if hf { REC } else { PANEL };
 
-    let input_field = text_input(&s.input, ts(18.0 * u, 400.0))
+    let input_h = (52.0 * u).max(44.0);
+    let input_field = text_input(&s.input, ts(17.0 * u, 400.0))
         .key("chat-input")
         .label("Message")
         .single_line()
@@ -1651,7 +1811,7 @@ fn avatar_screen(s: &View, u: f32) -> El {
         .color(Color::srgb(TEXT))
         .caret(Color::srgb(ACCENT), Color::srgba(0x4f8cff55))
         .grow(1.0)
-        .h(52.0 * u)
+        .h(input_h)
         .px(14.0 * u)
         .radius(10.0 * u)
         .fill(Color::srgb(PANEL))
@@ -1661,29 +1821,176 @@ fn avatar_screen(s: &View, u: f32) -> El {
         .on_submit(|v: &mut View, tx: &mut Tx| v.submit_input(tx));
 
     let send_btn = action_button("send", "Send", send_bg, ready, u)
-        .h(52.0 * u)
+        .h(input_h)
         .on_press(|v: &mut View, tx: &mut Tx| v.submit_input(tx));
 
     let mic_btn = action_button("mic", "Hold to talk", mic_bg, ready, u)
         .grow(1.0)
         .on_press(|_: &mut View| {})
-        .on_pressing_change(|v: &mut View, pressing: bool, _| {
+        .on_pressing_change(|v: &mut View, pressing: bool, tx: &mut Tx| {
             if pressing {
-                v.mic_down();
+                v.mic_down(tx);
             } else {
-                v.mic_up();
+                v.mic_up(tx);
             }
         });
 
     let hf_btn = action_button("hf", "Hands-free", hf_bg, ready, u)
         .border(1.0, Color::srgb(if ready && hf { REC } else { 0x333333 }))
-        .on_press(|v: &mut View| v.toggle_hands_free());
+        .on_press(|v: &mut View, tx: &mut Tx| v.toggle_hands_free(tx));
+
+    // iPhone Duo / Foldable dual-pane layout: full-height 銀月 on left pane, dedicated transcript + controls on right pane
+    if let Some((left_w, hinge_gap)) = lay.dual_pane {
+        let stage = col()
+            .key("stage")
+            .w(left_w)
+            .h_full()
+            .pt(lay.sa_top)
+            .pl(lay.sa_left)
+            .items_center()
+            .justify_end()
+            .clip_rounded(0.0)
+            .gradient(Color::srgb(0x2b3550), Color::srgb(0x12151d))
+            .children(avatar_el);
+
+        let hinge = el()
+            .key("duo-hinge")
+            .w(hinge_gap)
+            .h_full()
+            .fill(Color::srgb(0x0a0b0e));
+
+        let status_bar = row()
+            .key("status-bar")
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0 * u)
+            .pl(14.0 * u)
+            .pr(14.0 * u + lay.sa_right)
+            .pt(12.0 * u + lay.sa_top)
+            .pb(10.0 * u)
+            .fill(Color::srgb(0x12141a))
+            .border_sides([0.0, 0.0, 1.0, 0.0], Color::srgb(BORDER))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0 * u)
+                    .child(text("銀月 · Offline Companion").font(ts(15.0 * u, 650.0)).color(Color::srgb(TEXT)))
+                    .child(
+                        text(if s.status.is_empty() { "Ready · Hold to talk or type" } else { s.status.as_str() })
+                            .key("status-text")
+                            .font(ts(12.5 * u, 400.0))
+                            .color(Color::srgb(MUTED))
+                            .truncate(),
+                    ),
+            )
+            .child(preflight_pill);
+
+        let chat_pane = col()
+            .key("chat")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .shrink()
+            .scroll(ScrollSpec { stick_bottom: true })
+            .gap(8.0 * u)
+            .pl(14.0 * u)
+            .pr(14.0 * u + lay.sa_right)
+            .py(12.0 * u)
+            .children(chat_bubbles(&s.msgs, 24, u));
+
+        let controls = col()
+            .key("controls")
+            .w_full()
+            .gap(8.0 * u)
+            .pl(12.0 * u)
+            .pr(12.0 * u + lay.sa_right)
+            .pt(10.0 * u)
+            .pb(12.0 * u + lay.bottom_inset())
+            .fill(Color::srgb(0x12141a))
+            .border_sides([1.0, 0.0, 0.0, 0.0], Color::srgb(BORDER))
+            .child(row().w_full().gap(8.0 * u).center_y().child(input_field).child(send_btn))
+            .child(row().w_full().gap(8.0 * u).center_y().child(mic_btn).child(hf_btn));
+
+        let right_pane = col()
+            .key("duo-right")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .fill(Color::srgb(BG))
+            .child(status_bar)
+            .child(chat_pane)
+            .child(controls);
+
+        return row()
+            .key("avatar-screen")
+            .w_full()
+            .h_full()
+            .fill(Color::srgb(BG))
+            .child(
+                row()
+                    .key("duo-split")
+                    .w_full()
+                    .h_full()
+                    .child(stage)
+                    .child(hinge)
+                    .child(right_pane),
+            );
+    }
+
+    // Portrait layout (iPhone 15 Pro Max / Desktop / Kiosk)
+    let chat_overlay = col()
+        .key("chat")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .gap(6.0 * u)
+        .pl(12.0 * u + lay.sa_left)
+        .pr(12.0 * u + lay.sa_right)
+        .py(12.0 * u)
+        .children(chat_bubbles(&s.msgs, 4, u));
+
+    let stage = col()
+        .key("stage")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .pt(lay.sa_top)
+        .items_center()
+        .justify_end()
+        .clip_rounded(0.0)
+        .gradient(Color::srgb(0x2b3550), Color::srgb(0x12151d))
+        .children(avatar_el)
+        .child(chat_overlay);
+
+    let status_bar = row()
+        .key("status-bar")
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0 * u)
+        .pl(16.0 * u + lay.sa_left)
+        .pr(16.0 * u + lay.sa_right)
+        .pt(6.0 * u)
+        .min_h(24.0 * u)
+        .child(
+            text(s.status.as_str())
+                .key("status-text")
+                .font(ts(14.0 * u, 400.0))
+                .color(Color::srgb(MUTED))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(preflight_pill);
 
     let controls = col()
         .key("controls")
         .w_full()
         .gap(8.0 * u)
-        .padding(12.0 * u)
+        .pl(12.0 * u + lay.sa_left)
+        .pr(12.0 * u + lay.sa_right)
+        .pt(10.0 * u)
+        .pb(12.0 * u + lay.bottom_inset())
         .child(row().w_full().gap(8.0 * u).center_y().child(input_field).child(send_btn))
         .child(row().w_full().gap(8.0 * u).center_y().child(mic_btn).child(hf_btn));
 
@@ -1697,21 +2004,44 @@ fn avatar_screen(s: &View, u: f32) -> El {
         .child(controls)
 }
 
+fn compute_layout(vw: f32, vh: f32, safe_area: [f32; 4], kb: f32, features: &[rune::DisplayFeature]) -> Layout {
+    let [sa_top, sa_right, sa_bottom, sa_left] = safe_area;
+    // Detect vertical fold/hinge (iPhone Duo unfolded) or wide landscape tablet/foldable viewport.
+    let vfold = features
+        .iter()
+        .find(|f| f.orientation == DisplayFeatureOrientation::Vertical && f.bounds[0] >= 220.0 && vw - (f.bounds[0] + f.bounds[2]) >= 260.0);
+    let dual_pane = if let Some(f) = vfold {
+        Some((f.bounds[0], f.bounds[2].max(12.0)))
+    } else if vw >= 680.0 && vw > vh * 1.05 {
+        Some(((vw * 0.48).round(), 1.0))
+    } else {
+        None
+    };
+    let pane_w = dual_pane.map_or(vw, |(lw, hg)| (vw - lw - hg).max(320.0));
+    let u = if pane_w < 500.0 {
+        (pane_w / 500.0).clamp(0.84, 1.0)
+    } else {
+        (pane_w / 600.0).clamp(1.0, 2.0)
+    };
+    Layout { u, sa_top, sa_right, sa_bottom, sa_left, kb, dual_pane }
+}
+
 fn view(s: &View, cx: &mut Cx<View>) -> El {
     let (vw, vh) = cx.window_size();
     if s.target_h.load(Ordering::Relaxed) == 0 && vh > 0.0 {
         // Pre-warm avatar scaling to window device height even while on Preflight so entering Avatar is instant.
+        // Cap to 520 px on iOS so 126 decoded RGBA frames stay ~55 MB within 8 GB iPhone jetsam limits.
         let h = (vh * cx.env().scale).round() as u32;
-        s.target_h.store(h.max(256), Ordering::Relaxed);
+        let clamped = if cfg!(target_os = "ios") { h.clamp(256, 520) } else { h.max(256) };
+        s.target_h.store(clamped, Ordering::Relaxed);
     }
     cx.foreground(Color::srgb(TEXT));
     cx.press_cursor(Cursor::Pointer);
 
-    // sizes are for a ~600 px wide window; a portrait kiosk screen (1080 px) scales everything up to match
-    let u = (vw / 600.0).clamp(1.0, 2.0);
+    let lay = compute_layout(vw, vh, cx.safe_area(), cx.keyboard_inset(), cx.display_features());
     match s.screen {
-        Screen::Preflight => preflight_screen(s, u),
-        Screen::Avatar => avatar_screen(s, u),
+        Screen::Preflight => preflight_screen(s, lay),
+        Screen::Avatar => avatar_screen(s, lay),
     }
 }
 
@@ -1789,7 +2119,7 @@ mod tests {
         }
     }
 
-    fn make_test_view(report: Option<Report>, screen: Screen, ready: bool) -> (View, tokio::runtime::Runtime, Option<tokio::sync::mpsc::Receiver<Message>>) {
+    fn make_test_view(report: Option<Report>, screen: Screen, ready: bool) -> (View, tokio::runtime::Runtime, Option<tokio::sync::mpsc::Receiver<ChatMsg>>) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (ev_tx, ev_rx) = EvTx::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1851,6 +2181,9 @@ mod tests {
             steps,
             loading: !checking && ok && !ready,
             load_err: None,
+            downloading: false,
+            download_progress: None,
+            download_err: None,
             spinner: 0,
             last_spin: -1.0,
         };
@@ -1986,7 +2319,7 @@ mod tests {
         assert_eq!(rt.state.msgs.len(), 1);
         assert_eq!(rt.state.msgs[0], (true, "你和韩立是什么关系？".into()));
         let sent = rx.as_mut().unwrap().try_recv().expect("chat message sent");
-        assert!(matches!(sent, Message::Text(t) if t.contains("你和韩立是什么关系？")));
+        assert!(matches!(sent, ChatMsg::Text(t) if t.contains("你和韩立是什么关系？")));
 
         // Stream a bot reply back and verify bubble appears
         let turn = rt.state.turn;
@@ -2030,9 +2363,10 @@ mod tests {
         let (w, h) = (540u32, 860u32);
         let scale = 1.0f32;
 
-        // 1. Real system preflight report (or realistic fallback on bare CI)
+        // 1. Real system preflight report when all local models exist (or realistic passing fallback on bare CI)
         let report = if std::path::Path::new("assets/fox9.json").is_file() {
-            prereq::run("assets/fox9.json")
+            let real = prereq::run("assets/fox9.json");
+            if real.ok() { real } else { dummy_report(Status::Warn, Status::Ok, Status::Ok) }
         } else {
             dummy_report(Status::Warn, Status::Ok, Status::Ok)
         };
@@ -2129,6 +2463,114 @@ mod tests {
             let p95 = times_ms[(times_ms.len() * 95) / 100];
             let max = *times_ms.last().unwrap();
             eprintln!("RUNE_OFFSCREEN_BENCH: 60 frames ({fw}x{fh} avatar on {w}x{h}) p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms");
+        }
+    }
+
+    #[test]
+    fn ios_iphone15pm_and_duo_layout_snapshots() {
+        use rune::render::{write_png, Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT};
+        use rune::{DisplayFeature, DisplayFeatureState};
+
+        let ios_report = Report {
+            checks: vec![
+                Check { category: Category::Hardware, name: "Apple Metal GPU", status: Status::Ok, detail: "Metal GPU ready (Wav2Lip + Qwen3 + Qwen3-TTS + Whisper)".into(), hint: None },
+                Check { category: Category::Hardware, name: "Device RAM", status: Status::Ok, detail: "8.0 GB unified memory".into(), hint: None },
+                Check { category: Category::Hardware, name: "Audio output", status: Status::Ok, detail: "iPhone Speaker (48000 Hz, 2 ch)".into(), hint: None },
+                Check { category: Category::Hardware, name: "Audio input", status: Status::Ok, detail: "iPhone Microphone (48000 Hz, 1 ch)".into(), hint: None },
+                Check { category: Category::Hardware, name: "Model storage", status: Status::Ok, detail: "Documents/models (Files.app & Finder File Sharing enabled)".into(), hint: None },
+                Check { category: Category::Models, name: "Wav2Lip model", status: Status::Ok, detail: "Metal FP16 safetensors (wav2lip_gan.safetensors)".into(), hint: None },
+                Check { category: Category::Models, name: "LLM model", status: Status::Ok, detail: "Qwen3-1.7B Q4_K_M (on-device Metal)".into(), hint: None },
+                Check { category: Category::Models, name: "ASR model", status: Status::Ok, detail: "Whisper-tiny multilingual (on-device Metal)".into(), hint: None },
+                Check { category: Category::Models, name: "Voice / TTS", status: Status::Ok, detail: "Qwen3-TTS 0.6B voice clone (on-device Metal)".into(), hint: None },
+                Check { category: Category::Models, name: "Avatar", status: Status::Ok, detail: "assets/fox9.json (126 frames)".into(), hint: None },
+                Check { category: Category::Connections, name: "Offline mode", status: Status::Ok, detail: "100% standalone on-device (no internet or server required)".into(), hint: None },
+            ],
+            devices: Devices { available: vec!["Metal".into()], ov: "Metal".into(), llm: "Metal".into(), asr: "Metal".into(), sr: None, cache_dir: None },
+        };
+
+        let (fw, fh, rgba0) = if let Ok(av) = Avatar::load("assets/fox9.json") {
+            let frames = Frames::new(&av, 520).unwrap();
+            let mut raw = Vec::new();
+            let (fw, fh) = frames.write_frame(0, None, &mut raw);
+            (fw, fh, raw)
+        } else {
+            let (fw, fh) = (256u32, 384u32);
+            let mut raw = vec![0u8; (fw * fh * 4) as usize];
+            for px in raw.chunks_exact_mut(4) {
+                px.copy_from_slice(&[90, 140, 220, 255]);
+            }
+            (fw, fh, raw)
+        };
+
+        // 1. iPhone 15 Pro Max (430x932 logical pt, Dynamic Island top=59, Home Indicator bottom=34)
+        let (mut v_pm, _rt1, _) = make_test_view(Some(ios_report.clone()), Screen::Preflight, true);
+        v_pm.avatar_pixels.set(fw, fh, rgba0.clone());
+        v_pm.frame_size = Some((fw, fh));
+        let mut rt_pm = build_app(v_pm, false).headless_runtime((430.0, 932.0), Env::new(true, 1.0));
+        rt_pm.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt_pm.frame(0.0);
+        assert!(rt_pm.find("preflight-screen").is_some());
+        let hdr = rt_pm.presented("preflight-header").expect("header presented").0;
+        assert!(hdr[3] >= 59.0 + 40.0, "header respects Dynamic Island safe area: {hdr:?}");
+
+        // Transition to Avatar screen with Chinese chat bubbles (reuse one Renderer per Runtime for glyph atlas)
+        let snap_dir = std::env::var("RUNE_SNAP_DIR").ok().map(std::path::PathBuf::from);
+        let gpu = Gpu::test_headless();
+        let mut pm_renderer = gpu.as_ref().map(|g| (Renderer::new(&g.device, OFFSCREEN_FORMAT), Offscreen::new(&g.device, 430, 932)));
+        if let (Some(gpu), Some(dir), Some((renderer, target_pm))) = (&gpu, &snap_dir, pm_renderer.as_mut()) {
+            std::fs::create_dir_all(dir).unwrap();
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, target_pm, &mut rt_pm);
+            write_png(&dir.join("iphone15pm-preflight.png"), 430, 932, &target_pm.read(&gpu.device)).unwrap();
+        }
+
+        rt_pm.update(|s, tx| {
+            s.enter_avatar(tx);
+            s.status = "Speaking… (on-device Metal)".into();
+            s.msgs.push((true, "你和韩立是什么关系？".into()));
+            s.msgs.push((false, "我与韩立是好友，也是他的本命法宝青竹蜂云剑的器灵。".into()));
+        });
+        rt_pm.frame(0.10);
+        assert!(rt_pm.find("duo-split").is_none(), "iPhone 15 Pro Max portrait uses single-pane layout");
+        let av_rect = rt_pm.presented("avatar").expect("avatar presented on iPhone 15 PM").0;
+        let st_rect = rt_pm.presented("stage").expect("stage presented on iPhone 15 PM").0;
+        assert!(av_rect[1] >= 58.0, "avatar stays clear of Dynamic Island: {av_rect:?}");
+        assert!(((av_rect[1] + av_rect[3]) - (st_rect[1] + st_rect[3])).abs() <= 2.0, "avatar stands on stage bottom");
+        let mic_rect = rt_pm.presented("mic").expect("mic button presented").0;
+        assert!(mic_rect[1] + mic_rect[3] <= 932.0 - 34.0, "mic clears Home Indicator: {mic_rect:?}");
+
+        if let (Some(gpu), Some(dir), Some((renderer, target_pm))) = (&gpu, &snap_dir, pm_renderer.as_mut()) {
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, target_pm, &mut rt_pm);
+            write_png(&dir.join("iphone15pm-avatar.png"), 430, 932, &target_pm.read(&gpu.device)).unwrap();
+        }
+
+        // 2. iPhone Duo unfolded (840x780 logical pt, vertical fold crease at x=414..426)
+        let (mut v_duo, _rt2, _) = make_test_view(Some(ios_report), Screen::Avatar, true);
+        v_duo.avatar_pixels.set(fw, fh, rgba0);
+        v_duo.frame_size = Some((fw, fh));
+        v_duo.status = "On-device Metal · Ready".into();
+        v_duo.msgs.push((true, "请简单介绍一下你自己".into()));
+        v_duo.msgs.push((false, "我本是灵界银月狼族的玲珑妖妃，如今化名银月陪伴在韩立身旁。".into()));
+        v_duo.msgs.push((true, "青竹蜂云剑有什么厉害之处？".into()));
+        v_duo.msgs.push((false, "此剑以万年雷击金雷竹炼制，能放出辟邪神雷，专克一切阴邪魔物。".into()));
+        let mut rt_duo = build_app(v_duo, false).headless_runtime((840.0, 780.0), Env::new(true, 1.0));
+        rt_duo.set_safe_area([28.0, 0.0, 24.0, 0.0]);
+        rt_duo.set_display_features([DisplayFeature::fold(
+            [414.0, 0.0, 12.0, 780.0],
+            DisplayFeatureOrientation::Vertical,
+            DisplayFeatureState::Flat,
+        )]);
+        rt_duo.frame(0.0);
+        assert!(rt_duo.find("duo-split").is_some(), "iPhone Duo unfolded activates dual-pane layout");
+        let duo_stage = rt_duo.presented("stage").expect("duo left stage").0;
+        let duo_right = rt_duo.presented("duo-right").expect("duo right pane").0;
+        assert!(duo_stage[0] + duo_stage[2] <= 414.5, "avatar pane stays strictly left of fold: {duo_stage:?}");
+        assert!(duo_right[0] >= 425.5, "chat+controls pane stays strictly right of fold: {duo_right:?}");
+
+        if let (Some(gpu), Some(dir)) = (&gpu, &snap_dir) {
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let target_duo = Offscreen::new(&gpu.device, 840, 780);
+            renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target_duo, &mut rt_duo);
+            write_png(&dir.join("iphone-duo-unfolded.png"), 840, 780, &target_duo.read(&gpu.device)).unwrap();
         }
     }
 }

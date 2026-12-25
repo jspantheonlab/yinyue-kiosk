@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # Download everything a fresh clone needs to build and package the 100% pure-Rust app (zero Python, zero uv):
-# the OpenVINO GenAI archive and the model weights for linux, windows, or macos (Apple Silicon).
-# Skips what is already there. usage: deploy/fetch.sh linux|windows|macos [--ov-only]
+# the OpenVINO GenAI archive and the model weights for linux, windows, macos (Apple Silicon), or ios (standalone Metal).
+# Skips what is already there. usage: deploy/fetch.sh linux|windows|macos|ios [--ov-only|--w2l-only]
 # Needs: curl, tar (linux/macos) or unzip (windows).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-OS=${1:?linux|windows|macos}
+OS=${1:?linux|windows|macos|ios}
 MODE=${2:-}
 case "$OS" in
-  linux|macos|windows) ;;
-  *) echo "unknown OS $OS (expected: linux|windows|macos)" >&2; exit 1 ;;
+  linux|macos|windows|ios) ;;
+  *) echo "unknown OS $OS (expected: linux|windows|macos|ios)" >&2; exit 1 ;;
 esac
 
 check_host_cmds() {
   local missing=0 host_os cmds cmd hint
   host_os="$(uname -s)"
-  if [ "$OS" = windows ]; then cmds="curl unzip"; else cmds="curl tar"; fi
+  if [ "$OS" = windows ]; then cmds="curl unzip"; elif [ "$OS" = ios ]; then cmds="curl"; else cmds="curl tar"; fi
   for cmd in $cmds; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
       if [ "$host_os" = Darwin ]; then hint="xcode-select --install  (or: brew install $cmd)"
@@ -66,6 +66,23 @@ for d in third_party models; do
   fi
   [ -d "$d" ] || mkdir -p "$d"
 done
+
+if [ "$OS" = ios ]; then
+  echo "== iOS standalone Metal models (zero OpenVINO required)"
+  [ -s models/wav2lip_gan.safetensors ] || get wav2lip_gan.safetensors models/wav2lip_gan.safetensors
+  [ "$MODE" = --w2l-only ] && { echo "== done"; exit 0; }
+  hf_file ggml-org/Qwen3-1.7B-GGUF daeb8e2d528a760970442092f6bf1e55c3b659eb Qwen3-1.7B-Q4_K_M.gguf models/Qwen3-1.7B-Q4_K_M.gguf
+  hf_file OpenVINO/Qwen3-1.7B-int4-ov 6f32d81e9deebeca30bb5490a7176cf4fa8c79e3 tokenizer.json models/Qwen3-1.7B-tokenizer.json
+  if [ ! -s models/Qwen3-TTS-12Hz-0.6B-Base/model.safetensors ] || [ ! -s models/Qwen3-TTS-12Hz-0.6B-Base/speech_tokenizer/model.safetensors ]; then
+    hf_tree Qwen/Qwen3-TTS-12Hz-0.6B-Base 5d83992436eae1d760afd27aff78a71d676296fc models/Qwen3-TTS-12Hz-0.6B-Base
+    hf_tree Qwen/Qwen3-TTS-12Hz-0.6B-Base 5d83992436eae1d760afd27aff78a71d676296fc models/Qwen3-TTS-12Hz-0.6B-Base speech_tokenizer
+  fi
+  for f in config.json tokenizer.json model.safetensors; do
+    hf_file openai/whisper-tiny main "$f" "models/whisper-tiny/$f"
+  done
+  echo "== done"
+  exit 0
+fi
 
 echo "== OpenVINO GenAI $OV_VER"
 case $OS in

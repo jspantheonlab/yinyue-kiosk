@@ -1,13 +1,23 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(not(target_os = "ios"))]
 mod asr;
 mod bundle;
+#[cfg(not(target_os = "ios"))]
 mod genai;
+mod ios_models;
 mod lipsync;
 mod mel;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
 mod metal;
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod metal_asr;
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod metal_lipsync;
 mod native;
+#[cfg(not(target_os = "ios"))]
 mod ov;
 mod prereq;
 mod stream;
@@ -15,6 +25,7 @@ mod telemetry;
 mod vad;
 
 use anyhow::{bail, Context, Result};
+#[cfg(not(target_os = "ios"))]
 use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::State,
@@ -23,14 +34,25 @@ use axum::{
     Router,
 };
 use lipsync::{Avatar, Engine, Lipsync, FPS};
+#[cfg(not(target_os = "ios"))]
 use opentelemetry::trace::{Span, TraceContextExt, Tracer};
+#[cfg(not(target_os = "ios"))]
 use opentelemetry::{global, Context as Otel, KeyValue};
+#[cfg(not(target_os = "ios"))]
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Transport-neutral chat message shared between the web kiosk WebSocket and the native Rune UI
+/// (desktop and standalone iOS, with zero `axum` dependency on iOS).
+pub(crate) enum ChatMsg {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
 const CHUNK: usize = mel::SR as usize / 10; // feed audio in 100 ms pieces, like a streaming TTS would
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn default_tts_model() -> String {
     if let Ok(v) = std::env::var("TTS_MODEL") {
         if !v.trim().is_empty() {
@@ -49,12 +71,14 @@ pub(crate) fn env(k: &str, d: &str) -> String {
 }
 
 /// Decode a WAV (any rate/channels, int or float) to mono 16 kHz f32.
+#[cfg(not(target_os = "ios"))]
 fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>> {
     let (mono, sr) = read_wav(bytes)?;
     Ok(to_16k(&mono, sr))
 }
 
 /// WAV bytes -> (mono f32, sample rate).
+#[allow(dead_code)]
 fn read_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     let mut r = hound::WavReader::new(std::io::Cursor::new(bytes))?;
     let spec = r.spec();
@@ -91,6 +115,26 @@ fn resample(mono: &[f32], sr: u32, to: u32) -> Vec<f32> {
         .collect()
 }
 
+/// Trim leading/trailing silence and shorten long mid-sentence pauses (>200 ms) in TTS output.
+pub(crate) fn trim_silence(pcm: Vec<f32>, sr: u32) -> Vec<f32> {
+    let w = (sr / 100).max(1) as usize; // 10 ms windows
+    let loud: Vec<bool> = pcm.chunks(w).map(|c| c.iter().any(|x| x.abs() > 0.02)).collect();
+    let (Some(first), Some(last)) = (loud.iter().position(|&l| l), loud.iter().rposition(|&l| l)) else {
+        return pcm;
+    };
+    let (edge, max_gap) = (3, 20); // windows
+    let mut out = Vec::with_capacity(pcm.len());
+    let mut quiet = 0; // quiet windows in a row so far
+    for (i, c) in pcm.chunks(w).enumerate().take(last + edge + 1).skip(first.saturating_sub(edge)) {
+        quiet = if loud[i] { 0 } else { quiet + 1 };
+        let ahead = loud[i..].iter().position(|&l| l).unwrap_or(usize::MAX);
+        if loud[i] || i < first || i > last || quiet <= max_gap / 2 || ahead <= max_gap / 2 {
+            out.extend_from_slice(c);
+        }
+    }
+    out
+}
+
 fn jpeg(img: &image::RgbImage) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85).encode_image(img)?;
@@ -118,6 +162,60 @@ pub(crate) async fn shutdown_signal() {
     }
 }
 
+#[cfg(target_os = "ios")]
+fn main() -> Result<()> {
+    bundle::enter()?;
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let _otel = telemetry::init()?;
+    let avatar = env("AVATAR", "assets/fox9.json");
+    let rt = tokio::runtime::Runtime::new()?;
+    let web_started = Arc::new(AtomicBool::new(false));
+    native::run(avatar, web_started, rt.handle().clone(), move |report, av_path, existing_av, loader, _rt| {
+        if !report.ok() {
+            return;
+        }
+        let av = match existing_av {
+            Some(av) => {
+                loader.step(native::Step::Avatar, native::StepState::Done(format!("{} frames", av.len())));
+                av
+            }
+            None => {
+                loader.step(native::Step::Avatar, native::StepState::Running("Loading avatar…".into()));
+                match Avatar::load(&av_path) {
+                    Ok(av) => {
+                        let av = Arc::new(av);
+                        loader.step(native::Step::Avatar, native::StepState::Done(format!("{} frames", av.len())));
+                        loader.avatar(av.clone());
+                        av
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        loader.step(native::Step::Avatar, native::StepState::Failed(msg.clone()));
+                        loader.failed(msg);
+                        return;
+                    }
+                }
+            }
+        };
+        match load_models(av, &report.devices, None, &|s, st| loader.step(s, st), &|| loader.is_stopped()) {
+            Ok(app) => {
+                if !loader.is_stopped() {
+                    loader.ready(app);
+                }
+            }
+            Err(e) => {
+                if !loader.is_stopped() {
+                    let msg = format!("{e:#}");
+                    crate::log!("ios startup failed: {msg}");
+                    loader.failed(msg);
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "ios"))]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
@@ -230,12 +328,14 @@ fn main() -> Result<()> {
 }
 
 /// Lip-sync engine from resolved devices: W2L model on `dev.ov`, plus the optional upscaler and model cache.
+#[cfg(not(target_os = "ios"))]
 fn engine(model: &str, dev: &prereq::Devices) -> Result<Engine> {
     let sr = dev.sr.as_ref().map(|(m, d)| (m.as_str(), d.as_str()));
     Engine::new(model, &dev.ov, sr, dev.cache_dir.as_deref())
 }
 
 /// Offline check of the streaming path: wav -> chunks -> frames -> ffmpeg mp4.
+#[cfg(not(target_os = "ios"))]
 fn render(avatar: &str, wav: &str, out: &str) -> Result<()> {
     let dev = prereq::run(avatar).devices;
     let model = env("W2L_MODEL", "models/wav2lip_gan.xml");
@@ -409,6 +509,7 @@ const MAX_HISTORY: usize = 12; // messages kept per session, bounds prompt size 
 pub struct App {
     eng: Mutex<Engine>, // lip-sync; sessions take turns (kiosk = one user)
     av: Arc<Avatar>,
+    #[allow(dead_code)]
     idle_jpeg: Vec<u8>,
     llm: Mutex<LlmBackend>,
     asr: Mutex<AsrBackend>,
@@ -419,34 +520,49 @@ pub struct App {
 }
 
 enum LlmBackend {
+    #[cfg(not(target_os = "ios"))]
     Ov(genai::Llm),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
     Metal(metal::MetalLlm),
+    #[cfg(not(target_os = "ios"))]
     Http { url: String, model: String, api_key: String },
 }
 
 impl LlmBackend {
     fn chat(&mut self, messages: &serde_json::Value, max_new_tokens: usize, on_text: impl FnMut(&str) -> bool) -> Result<()> {
         match self {
+            #[cfg(not(target_os = "ios"))]
             LlmBackend::Ov(llm) => llm.chat(messages, max_new_tokens, on_text),
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
             LlmBackend::Metal(llm) => llm.chat(messages, max_new_tokens, on_text),
+            #[cfg(not(target_os = "ios"))]
             LlmBackend::Http { url, model, api_key } => http_chat_stream(url, model, api_key, messages, max_new_tokens, on_text),
         }
     }
 }
 
 enum AsrBackend {
+    #[cfg(not(target_os = "ios"))]
     SenseVoice(asr::SenseVoice),
+    #[cfg(not(target_os = "ios"))]
     Whisper(genai::Whisper),
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    Metal(metal_asr::MetalAsr),
+    #[cfg(not(target_os = "ios"))]
     Http(String),
 }
 
 impl AsrBackend {
     fn transcribe(&mut self, pcm: &[f32]) -> Result<String> {
         match self {
+            #[cfg(not(target_os = "ios"))]
             AsrBackend::SenseVoice(sv) => sv.transcribe(pcm),
+            #[cfg(not(target_os = "ios"))]
             AsrBackend::Whisper(w) => w.transcribe(pcm),
+            #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
+            AsrBackend::Metal(w) => w.transcribe(pcm),
+            #[cfg(not(target_os = "ios"))]
             AsrBackend::Http(url) => {
                 let wav = encode_wav_16k(pcm)?;
                 let body = http_post_bytes(url, "audio/wav", &wav)?;
@@ -458,13 +574,19 @@ impl AsrBackend {
 
     fn label(&self) -> &'static str {
         match self {
+            #[cfg(not(target_os = "ios"))]
             AsrBackend::SenseVoice(_) => "sensevoice",
+            #[cfg(not(target_os = "ios"))]
             AsrBackend::Whisper(_) => "whisper",
+            #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
+            AsrBackend::Metal(_) => "whisper-metal",
+            #[cfg(not(target_os = "ios"))]
             AsrBackend::Http(_) => "http-asr",
         }
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn encode_wav_16k(pcm: &[f32]) -> Result<Vec<u8>> {
     let spec = hound::WavSpec {
         channels: 1,
@@ -485,32 +607,38 @@ fn encode_wav_16k(pcm: &[f32]) -> Result<Vec<u8>> {
 
 /// Text-to-speech: OpenVINO in-process, Apple Silicon Candle Metal in-process, or an optional external HTTP TTS service (`TTS_URL`).
 enum Speaker {
+    #[cfg(not(target_os = "ios"))]
     Ov(genai::Tts, genai::Voice),
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
     Metal(metal::MetalTts),
+    #[cfg(not(target_os = "ios"))]
     Http { url: String, req: serde_json::Value },
 }
 
 impl Speaker {
     fn speak(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
         match self {
+            #[cfg(not(target_os = "ios"))]
             Speaker::Ov(tts, voice) => tts.speak(text, voice),
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))]
             Speaker::Metal(tts) => tts.speak(text),
+            #[cfg(not(target_os = "ios"))]
             Speaker::Http { url, req } => {
                 req["text"] = text.into();
                 let (pcm, sr) = read_wav(&http_post(url, &req.to_string())?)?;
-                Ok((genai::trim_silence(pcm, sr), sr))
+                Ok((trim_silence(pcm, sr), sr))
             }
         }
     }
 }
 
 /// Minimal blocking HTTP/1.1 POST of JSON to a local service (`http://host:port/path`); returns the body.
+#[cfg(not(target_os = "ios"))]
 fn http_post(url: &str, body: &str) -> Result<Vec<u8>> {
     http_post_bytes(url, "application/json", body.as_bytes())
 }
 
+#[cfg(not(target_os = "ios"))]
 fn connect_http(url: &str) -> Result<(std::net::TcpStream, String, String)> {
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
@@ -535,6 +663,7 @@ fn connect_http(url: &str) -> Result<(std::net::TcpStream, String, String)> {
     Ok((s, host.to_string(), path))
 }
 
+#[cfg(not(target_os = "ios"))]
 fn http_post_bytes(url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
     let (mut s, host, path) = connect_http(url)?;
@@ -556,6 +685,7 @@ fn http_post_bytes(url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -573,6 +703,7 @@ fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Extract streamed delta text from one OpenAI SSE `data: ...` line. Returns `Ok(None)` on `[DONE]`.
+#[cfg(not(target_os = "ios"))]
 fn parse_sse_line(line: &str) -> Result<Option<String>> {
     let trimmed = line.trim();
     let Some(data) = trimmed.strip_prefix("data:") else {
@@ -592,6 +723,7 @@ fn parse_sse_line(line: &str) -> Result<Option<String>> {
 }
 
 /// Streaming OpenAI-compatible `/v1/chat/completions` client (works with `llama-server`, `ollama`, `vllm`, etc.).
+#[cfg(not(target_os = "ios"))]
 fn http_chat_stream(
     url: &str,
     model: &str,
@@ -701,6 +833,7 @@ fn zh_voice(default_zh: bool) -> bool {
 }
 
 /// `tts_url` set: external HTTP TTS service cloning VOICE. Otherwise OpenVINO Kokoro or Qwen3-TTS Base voice clone.
+#[cfg(not(target_os = "ios"))]
 fn tts(dir: &str, device: &str, tts_url: Option<&str>, cache_dir: Option<&str>) -> Result<Speaker> {
     let wav = env("VOICE", "assets/voice/ref.wav");
     let transcript = || std::fs::read_to_string(std::path::Path::new(&wav).with_extension("txt")).with_context(|| format!("transcript for {wav}"));
@@ -730,6 +863,7 @@ fn tts(dir: &str, device: &str, tts_url: Option<&str>, cache_dir: Option<&str>) 
     Ok(Speaker::Ov(engine, genai::Voice::Clone(voice)))
 }
 
+#[cfg(not(target_os = "ios"))]
 async fn serve(avatar: &str, port: &str) -> Result<()> {
     let _otel = telemetry::init()?;
     let report = prereq::run(avatar);
@@ -752,9 +886,92 @@ async fn serve(avatar: &str, port: &str) -> Result<()> {
     }
 }
 
+/// Load every model in-process on standalone iOS (100% pure-Rust Candle Metal GPU, zero OpenVINO / Python).
+/// Loads models sequentially to keep peak initialization RAM well inside iOS 8 GB jetsam limits.
+#[cfg(target_os = "ios")]
+pub fn load_models(
+    av: Arc<Avatar>,
+    dev: &prereq::Devices,
+    _tts_url: Option<String>,
+    on_step: &(impl Fn(native::Step, native::StepState) + Sync),
+    stopped: &(impl Fn() -> bool + Sync),
+) -> Result<Arc<App>> {
+    let t_all = std::time::Instant::now();
+    let resolve_str = |k: &str, default: &str| -> String {
+        bundle::resolve_model_path(&env(k, default)).to_string_lossy().into_owned()
+    };
+
+    on_step(native::Step::Lipsync, native::StepState::Running("Loading Wav2Lip (Metal)…".into()));
+    let t = std::time::Instant::now();
+    let w2l_path = resolve_str("METAL_W2L_MODEL", metal_lipsync::DEFAULT_W2L_SAFETENSORS);
+    let eng = Engine::new(&w2l_path, &dev.ov, None, None).inspect_err(|e| {
+        on_step(native::Step::Lipsync, native::StepState::Failed(format!("{e:#}")));
+    })?;
+    let w2l_dev = eng.device_name();
+    crate::log!("ios lipsync loaded in {:.1}s ({w2l_dev})", t.elapsed().as_secs_f32());
+    on_step(native::Step::Lipsync, native::StepState::Done(format!("Lip-sync ready ({w2l_dev})")));
+    if stopped() {
+        bail!("startup cancelled");
+    }
+
+    on_step(native::Step::Asr, native::StepState::Running("Loading Whisper ASR (Metal)…".into()));
+    let t = std::time::Instant::now();
+    let asr_dir = resolve_str("METAL_ASR_MODEL", metal_asr::DEFAULT_WHISPER_DIR);
+    let asr = AsrBackend::Metal(metal_asr::MetalAsr::new(&asr_dir).inspect_err(|e| {
+        on_step(native::Step::Asr, native::StepState::Failed(format!("{e:#}")));
+    })?);
+    crate::log!("ios asr loaded in {:.1}s ({})", t.elapsed().as_secs_f32(), dev.asr);
+    on_step(native::Step::Asr, native::StepState::Done(format!("Whisper ready ({})", dev.asr)));
+    if stopped() {
+        bail!("startup cancelled");
+    }
+
+    on_step(native::Step::Llm, native::StepState::Running("Loading Qwen3-1.7B LLM (Metal)…".into()));
+    let t = std::time::Instant::now();
+    let gguf = resolve_str("METAL_LLM_MODEL", metal::DEFAULT_LLM_GGUF);
+    let tok = resolve_str("METAL_LLM_TOKENIZER", metal::DEFAULT_LLM_TOKENIZER);
+    let llm = LlmBackend::Metal(metal::MetalLlm::new(&gguf, &tok).inspect_err(|e| {
+        on_step(native::Step::Llm, native::StepState::Failed(format!("{e:#}")));
+    })?);
+    crate::log!("ios llm loaded in {:.1}s ({})", t.elapsed().as_secs_f32(), dev.llm);
+    on_step(native::Step::Llm, native::StepState::Done(format!("Qwen3 ready ({})", dev.llm)));
+    if stopped() {
+        bail!("startup cancelled");
+    }
+
+    on_step(native::Step::Voice, native::StepState::Running("Loading Qwen3-TTS voice clone (Metal)…".into()));
+    let t = std::time::Instant::now();
+    let tts_dir = resolve_str("METAL_TTS_MODEL", metal::DEFAULT_TTS_DIR);
+    let wav = env("VOICE", "assets/voice/ref.wav");
+    let ref_txt = std::fs::read_to_string(std::path::Path::new(&wav).with_extension("txt"))
+        .with_context(|| format!("transcript for {wav}"))?;
+    let lang = env("TTS_LANG", "chinese");
+    let sp = Speaker::Metal(metal::MetalTts::new(&tts_dir, &wav, &ref_txt, &lang).inspect_err(|e| {
+        on_step(native::Step::Voice, native::StepState::Failed(format!("{e:#}")));
+    })?);
+    crate::log!("ios tts loaded in {:.1}s ({})", t.elapsed().as_secs_f32(), dev.llm);
+    on_step(native::Step::Voice, native::StepState::Done(format!("Voice ready ({})", dev.llm)));
+
+    let idle_jpeg = av.jpeg(0).to_vec();
+    let app = Arc::new(App {
+        eng: Mutex::new(eng),
+        av,
+        idle_jpeg,
+        llm: Mutex::new(llm),
+        asr: Mutex::new(asr),
+        tts: Mutex::new(sp),
+        devices: dev.clone(),
+        tts_device: dev.llm.clone(),
+        zh: zh_voice(true),
+    });
+    crate::log!("ios models loaded in {:.1}s (standalone on-device {})", t_all.elapsed().as_secs_f32(), dev.llm);
+    Ok(app)
+}
+
 /// Load every model in-process (zero Python, zero child services), keeping `av.canvas` lazy.
 /// On Apple Silicon with Metal weights present (`BACKEND=auto|metal`), loads Candle Metal GPU Qwen3 + Qwen3-TTS
 /// in parallel with OpenVINO CPU Wav2Lip + SenseVoiceSmall. Otherwise runs all models on OpenVINO GenAI.
+#[cfg(not(target_os = "ios"))]
 pub fn load_models(
     av: Arc<Avatar>,
     dev: &prereq::Devices,
@@ -964,6 +1181,7 @@ pub fn load_models(
 }
 
 /// The web kiosk page and its WebSocket on `port` (also what phones use over the LAN / Tailscale).
+#[cfg(not(target_os = "ios"))]
 pub async fn serve_app(app: Arc<App>, port: &str) -> Result<()> {
     let sr = if app.eng.lock().unwrap().has_sr() { " + upscaler" } else { "" };
     let device = app.devices.ov.clone();
@@ -978,8 +1196,8 @@ pub async fn serve_app(app: Arc<App>, port: &str) -> Result<()> {
     Ok(())
 }
 
-fn json(v: serde_json::Value) -> Message {
-    Message::Text(v.to_string().into())
+fn json(v: serde_json::Value) -> ChatMsg {
+    ChatMsg::Text(v.to_string())
 }
 
 /// Client -> server: {"type":"offer","sdp"} (WebRTC, answered with {"type":"answer","sdp","alpha"}; with alpha the
@@ -988,34 +1206,47 @@ fn json(v: serde_json::Value) -> Message {
 /// Server -> client: {"type":"user"|"bot"|"end"|"error", "turn", ...} and {"type":"speaking","on"} when speech starts/stops
 /// showing. Video and audio go over WebRTC as one continuous stream (idle loop between sentences).
 /// The client drops text tagged with a turn other than its latest.
+#[cfg(not(target_os = "ios"))]
 async fn session(ws: WebSocket, app: Arc<App>) {
     use futures_util::{SinkExt, StreamExt};
     let (mut sink, stream) = ws.split();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(256);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ChatMsg>(256);
     let writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
-            if sink.send(m).await.is_err() {
+            let ws_msg = match m {
+                ChatMsg::Text(t) => Message::Text(t.into()),
+                ChatMsg::Binary(b) => Message::Binary(b.into()),
+            };
+            if sink.send(ws_msg).await.is_err() {
                 break;
             }
         }
     });
-    let incoming = stream.take_while(|m| std::future::ready(m.is_ok())).filter_map(|m| std::future::ready(m.ok()));
+    let incoming = stream.take_while(|m| std::future::ready(m.is_ok())).filter_map(|m| {
+        std::future::ready(match m.ok() {
+            Some(Message::Text(t)) => Some(ChatMsg::Text(t.to_string())),
+            Some(Message::Binary(b)) => Some(ChatMsg::Binary(b.to_vec())),
+            _ => None,
+        })
+    });
     conversation(incoming, tx, app, Arc::new(stream::Player::default())).await; // drops the peer (media loop) and tx
     let _ = writer.await;
 }
 
 /// One visitor's conversation, whatever the transport: `incoming` client messages (see `session`), replies on `tx`,
 /// speech scheduled on `player`. The web page attaches a WebRTC stream with an offer; the native window plays `player` itself.
-pub async fn conversation(incoming: impl futures_util::Stream<Item = Message>, tx: Tx, app: Arc<App>, player: Arc<stream::Player>) {
+pub(crate) async fn conversation(incoming: impl futures_util::Stream<Item = ChatMsg>, tx: Tx, app: Arc<App>, player: Arc<stream::Player>) {
     use futures_util::StreamExt;
     let mut stream = std::pin::pin!(incoming);
     let history = Arc::new(Mutex::new(vec![serde_json::json!({"role": "system", "content": system_prompt(app.zh, "")})]));
+    #[cfg(not(target_os = "ios"))]
     let mut _peer: Option<stream::Peer> = None; // dropped (closed) with the session
     let mut running: Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)> = None;
     while let Some(msg) = stream.next().await {
         let input = match msg {
-            Message::Text(t) => {
+            ChatMsg::Text(t) => {
                 let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+                #[cfg(not(target_os = "ios"))]
                 if v["type"] == "offer" {
                     let tx1 = tx.clone();
                     let speaking = move |on: bool| drop(tx1.try_send(json(serde_json::json!({"type": "speaking", "on": on}))));
@@ -1038,7 +1269,7 @@ pub async fn conversation(incoming: impl futures_util::Stream<Item = Message>, t
                     _ => continue,
                 }
             }
-            Message::Binary(b) if b.len() >= 2 => {
+            ChatMsg::Binary(b) if b.len() >= 2 => {
                 let pcm = b[2..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0).collect();
                 Some((u16::from_le_bytes([b[0], b[1]]), Input::Audio(pcm)))
             }
@@ -1059,6 +1290,7 @@ pub async fn conversation(incoming: impl futures_util::Stream<Item = Message>, t
         cancel.store(true, Ordering::Relaxed);
         let _ = task.await;
     }
+    #[cfg(not(target_os = "ios"))]
     drop(_peer); // stops the media loop, which holds a sender (speaking events): otherwise the session's writer never ends
     drop(tx);
 }
@@ -1075,12 +1307,15 @@ async fn turn_task(app: Arc<App>, history: Arc<Mutex<Vec<serde_json::Value>>>, t
         json(v)
     };
     let t0 = std::time::Instant::now();
+    #[cfg(not(target_os = "ios"))]
     let tracer = global::tracer("avatar");
+    #[cfg(not(target_os = "ios"))]
     let cx = Otel::current_with_span(tracer.start("turn"));
     let text = match input {
         Input::Text(t) => Some(t),
         Input::Audio(pcm) => {
             let app_asr = app.clone();
+            #[cfg(not(target_os = "ios"))]
             let span = tracer.start_with_context("asr", &cx);
             let (t, asr_kind) = tokio::task::spawn_blocking(move || {
                 let mut g = app_asr.asr.lock().unwrap();
@@ -1089,8 +1324,11 @@ async fn turn_task(app: Arc<App>, history: Arc<Mutex<Vec<serde_json::Value>>>, t
             })
             .await
             .unwrap_or_else(|_| (String::new(), "asr"));
-            drop(span);
-            telemetry::m().asr.record(t0.elapsed().as_secs_f64(), &[]);
+            #[cfg(not(target_os = "ios"))]
+            {
+                drop(span);
+                telemetry::m().asr.record(t0.elapsed().as_secs_f64(), &[]);
+            }
             telemetry::busy(&app.devices.asr, asr_kind, t0.elapsed());
             crate::log!("turn {id}: asr ({asr_kind}) {:.2}s", t0.elapsed().as_secs_f32());
             let _ = tx.send(send(serde_json::json!({"type": "user", "text": t}))).await;
@@ -1108,7 +1346,11 @@ async fn turn_task(app: Arc<App>, history: Arc<Mutex<Vec<serde_json::Value>>>, t
         *sys = serde_json::json!({"role": "system", "content": system_prompt(app.zh, &query_ctx)});
     }
     msgs.push(serde_json::json!({"role": "user", "content": text}));
-    let end = match turn(app, msgs.clone(), tx.clone(), player, id, cancel, t0, cx.clone()).await {
+    #[cfg(not(target_os = "ios"))]
+    let turn_res = turn(app, msgs.clone(), tx.clone(), player, id, cancel, t0, cx.clone()).await;
+    #[cfg(target_os = "ios")]
+    let turn_res = turn(app, msgs.clone(), tx.clone(), player, id, cancel, t0).await;
+    let end = match turn_res {
         Ok(reply) => {
             // an interrupted reply is kept as far as it got, so the model knows what it already said
             msgs.push(serde_json::json!({"role": "assistant", "content": reply}));
@@ -1120,6 +1362,7 @@ async fn turn_task(app: Arc<App>, history: Arc<Mutex<Vec<serde_json::Value>>>, t
         }
         Err(e) => serde_json::json!({"type": "error", "text": e.to_string()}),
     };
+    #[cfg(not(target_os = "ios"))]
     cx.span().end();
     let _ = tx.send(send(end)).await;
 }
@@ -1152,13 +1395,24 @@ fn speakable(s: &str) -> String {
 }
 
 /// LLM streams text -> sentences -> TTS -> lipsync, concurrently. Returns the full reply.
-type Tx = tokio::sync::mpsc::Sender<Message>;
+type Tx = tokio::sync::mpsc::Sender<ChatMsg>;
 
 /// Returns the reply text; stops early (Ok, partial text) once `cancel` is set.
-async fn turn(app: Arc<App>, messages: Vec<serde_json::Value>, tx: Tx, player: Arc<stream::Player>, id: u16, cancel: Arc<AtomicBool>, t0: std::time::Instant, cx: Otel) -> Result<String> {
+async fn turn(
+    app: Arc<App>,
+    messages: Vec<serde_json::Value>,
+    tx: Tx,
+    player: Arc<stream::Player>,
+    id: u16,
+    cancel: Arc<AtomicBool>,
+    t0: std::time::Instant,
+    #[cfg(not(target_os = "ios"))] cx: Otel,
+) -> Result<String> {
+    #[cfg(not(target_os = "ios"))]
     let tracer = global::tracer("avatar");
     let (stx, srx) = std::sync::mpsc::channel::<String>();
     let (app1, tx1, cancel1) = (app.clone(), tx.clone(), cancel.clone());
+    #[cfg(not(target_os = "ios"))]
     let mut llm_span = tracer.start_with_context("llm", &cx);
     let llm = tokio::task::spawn_blocking(move || -> Result<String> {
         let (mut full, mut buf, mut first) = (String::new(), String::new(), true);
@@ -1179,13 +1433,18 @@ async fn turn(app: Arc<App>, messages: Vec<serde_json::Value>, tx: Tx, player: A
             let _ = stx.send(buf.trim().to_string());
         }
         telemetry::busy(&app1.devices.llm, "llm", t_llm.elapsed());
-        llm_span.set_attribute(KeyValue::new("chars", full.chars().count() as i64));
-        llm_span.end();
+        #[cfg(not(target_os = "ios"))]
+        {
+            llm_span.set_attribute(KeyValue::new("chars", full.chars().count() as i64));
+            llm_span.end();
+        }
         Ok(speakable(&full))
     });
     // TTS runs one sentence ahead of lip-sync, so the next sentence is synthesised while this one is lip-synced
     let (ptx, prx) = std::sync::mpsc::sync_channel::<(Vec<f32>, u32)>(1);
-    let (app2, cancel2, cx2) = (app.clone(), cancel.clone(), cx.clone());
+    let (app2, cancel2) = (app.clone(), cancel.clone());
+    #[cfg(not(target_os = "ios"))]
+    let cx2 = cx.clone();
     let tts = tokio::task::spawn_blocking(move || -> Result<()> {
         for (n, sentence) in srx.iter().enumerate() {
             let t_sentence = t0.elapsed().as_secs_f32();
@@ -1197,11 +1456,16 @@ async fn turn(app: Arc<App>, messages: Vec<serde_json::Value>, tx: Tx, player: A
                 continue;
             }
             let t_tts = std::time::Instant::now();
+            #[cfg(not(target_os = "ios"))]
             let mut span = global::tracer("avatar").start_with_context("tts", &cx2);
+            #[cfg(not(target_os = "ios"))]
             span.set_attribute(KeyValue::new("text", text.clone()));
             let (pcm, sr) = { app2.tts.lock().unwrap().speak(&text)? };
-            span.end();
-            telemetry::m().tts_speed.record(pcm.len() as f64 / sr as f64 / t_tts.elapsed().as_secs_f64(), &[]);
+            #[cfg(not(target_os = "ios"))]
+            {
+                span.end();
+                telemetry::m().tts_speed.record(pcm.len() as f64 / sr as f64 / t_tts.elapsed().as_secs_f64(), &[]);
+            }
             telemetry::busy(&app2.tts_device, "tts", t_tts.elapsed());
             crate::log!(
                 "turn {id}: tts {n}: {:.1}s audio in {:.1}s (sentence ready {t_sentence:.2}s)",
@@ -1215,6 +1479,7 @@ async fn turn(app: Arc<App>, messages: Vec<serde_json::Value>, tx: Tx, player: A
         Ok(())
     });
     let speak = tokio::task::spawn_blocking(move || -> Result<()> {
+        #[cfg(not(target_os = "ios"))]
         let tracer = global::tracer("avatar");
         let mut prev_end = None;
         for (n, (pcm, sr)) in prx.iter().enumerate() {
@@ -1225,16 +1490,19 @@ async fn turn(app: Arc<App>, messages: Vec<serde_json::Value>, tx: Tx, player: A
             let seg = player.schedule(resample(&pcm, sr, stream::SR));
             if n == 0 {
                 let lead = seg.start.saturating_sub(player.now()) as f32 / FPS as f32;
+                #[cfg(not(target_os = "ios"))]
                 telemetry::m().first_audio.record(t0.elapsed().as_secs_f64(), &[]);
                 crate::log!("turn {id}: first audio ready {:.2}s, shown in {lead:.2}s", t0.elapsed().as_secs_f32());
             } else if let Some(end) = prev_end {
                 // silence between this sentence and the previous one on the stream clock (0 = back to back)
+                #[cfg(not(target_os = "ios"))]
                 telemetry::m().gap.record(seg.start.saturating_sub(end) as f64 / FPS as f64, &[]);
                 crate::log!("turn {id}: gap before sentence {n}: {:.2}s", seg.start.saturating_sub(end) as f32 / FPS as f32);
             }
             prev_end = Some(seg.start + seg.frames());
             let pcm16 = to_16k(&pcm, sr);
             let tl = std::time::Instant::now();
+            #[cfg(not(target_os = "ios"))]
             let span = tracer.start_with_context("lipsync", &cx);
             let mut eng = app.eng.lock().unwrap();
             let mut ls = Lipsync::new(seg.start as usize);
@@ -1248,8 +1516,11 @@ async fn turn(app: Arc<App>, messages: Vec<serde_json::Value>, tx: Tx, player: A
                     seg.push_patch(patch);
                 }
             }
-            drop(span);
-            telemetry::m().lipsync_speed.record(seg.frames() as f64 / FPS as f64 / tl.elapsed().as_secs_f64(), &[]);
+            #[cfg(not(target_os = "ios"))]
+            {
+                drop(span);
+                telemetry::m().lipsync_speed.record(seg.frames() as f64 / FPS as f64 / tl.elapsed().as_secs_f64(), &[]);
+            }
             let left = (seg.start + seg.frames()).saturating_sub(player.now()) as f32 / FPS as f32;
             crate::log!(
                 "turn {id}: lipsync {n}: {:.1}s video in {:.1}s, done {left:.1}s before its end",
@@ -1304,6 +1575,7 @@ mod tests {
         assert!(war_q.contains("黄龙山之战"));
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn parses_openai_sse_and_chunked() {
         assert_eq!(parse_sse_line("data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n").unwrap().as_deref(), Some("你好"));
@@ -1313,6 +1585,7 @@ mod tests {
         assert_eq!(decoded, b"hello world");
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn encodes_and_decodes_wav_roundtrip() {
         let src = vec![0.0f32, 0.5, -0.5, 0.25];

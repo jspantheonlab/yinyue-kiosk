@@ -373,22 +373,7 @@ impl Tts {
 
 /// Qwen3-TTS pads its output and sometimes pauses for seconds at punctuation: keep 30 ms of silence at each end
 /// and shorten every inner pause to at most 200 ms.
-pub fn trim_silence(pcm: Vec<f32>, sr: u32) -> Vec<f32> {
-    let w = (sr / 100) as usize; // 10 ms windows
-    let loud: Vec<bool> = pcm.chunks(w).map(|c| c.iter().any(|x| x.abs() > 0.02)).collect();
-    let (Some(first), Some(last)) = (loud.iter().position(|&l| l), loud.iter().rposition(|&l| l)) else { return pcm };
-    let (edge, max_gap) = (3, 20); // windows
-    let mut out = Vec::with_capacity(pcm.len());
-    let mut quiet = 0; // quiet windows in a row so far
-    for (i, c) in pcm.chunks(w).enumerate().take(last + edge + 1).skip(first.saturating_sub(edge)) {
-        quiet = if loud[i] { 0 } else { quiet + 1 };
-        let ahead = loud[i..].iter().position(|&l| l).unwrap_or(usize::MAX); // quiet windows left in this pause, this one included
-        if loud[i] || i < first || i > last || quiet <= max_gap / 2 || ahead <= max_gap / 2 {
-            out.extend_from_slice(c);
-        }
-    }
-    out
-}
+pub(crate) use crate::trim_silence;
 
 #[cfg(test)]
 mod tests {

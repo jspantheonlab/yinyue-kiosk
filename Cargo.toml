@@ -5,14 +5,24 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
-async-trait = { version = "0.1.92", default-features = false }
-axum = { version = "0.8.9", features = ["ws"] }
 bytes = "1.12.2"
 cpal = "0.18.2"
 env_logger = "0.11.12"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 hound = "3.5.1"
 image = "0.25.10"
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["full-runtime", "text-full", "embedded-sans", "aat", "autohint", "tt-hinting", "text-edit", "text-selection", "cpu-boot", "retained-paint", "partial-damage", "uber-shaders", "layer-effects", "metal-backend", "a11y-tree", "accessibility"] }
+rustfft = "6.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["full"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["x11"] }
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+async-trait = { version = "0.1.92", default-features = false }
+axum = { version = "0.8.9", features = ["ws"] }
 openh264 = "0.9"
 opentelemetry = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics", "trace", "logs"] }
@@ -20,19 +30,18 @@ opentelemetry_sdk = { version = "0.33.1", features = ["metrics", "trace", "logs"
 openvino = "0.11.2"
 opus = "0.4"
 rtc = { version = "0.21.2", default-features = false }
-rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["full-runtime", "text-full", "embedded-sans", "aat", "autohint", "tt-hinting", "text-edit", "text-selection", "cpu-boot", "retained-paint", "partial-damage", "uber-shaders", "layer-effects", "metal-backend", "x11", "a11y-tree", "accessibility"] }
-rustfft = "6.4.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["full"] }
 webrtc = "0.21"
 
 [dev-dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["headless", "png"] }
 
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "ios"))'.dependencies]
 candle-core = { version = "=0.11.0", features = ["metal", "accelerate"] }
 candle-nn = { version = "=0.11.0", features = ["metal"] }
 candle-transformers = { version = "=0.11.0", features = ["metal"] }
 talechime-qwen3-tts = { version = "0.4.1", features = ["metal"] }
-tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+libc = "0.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls"] }

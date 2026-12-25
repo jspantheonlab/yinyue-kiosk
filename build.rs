@@ -3,8 +3,12 @@
 // Windows: OPENVINO_INSTALL_DIR = the Windows archive (import libs in runtime/lib/intel64/Release; the DLLs go next to the exe);
 // macOS: the macOS arm64 archive in third_party/ov (dylibs in runtime/lib/arm64/Release; @executable_path/lib for the bundle).
 fn main() {
-    let root = std::env::var("OPENVINO_INSTALL_DIR").unwrap_or_else(|_| format!("{}/third_party/ov", env!("CARGO_MANIFEST_DIR")));
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "ios" {
+        // Standalone iOS builds run 100% pure-Rust Candle Metal (zero OpenVINO native libs).
+        return;
+    }
+    let root = std::env::var("OPENVINO_INSTALL_DIR").unwrap_or_else(|_| format!("{}/third_party/ov", env!("CARGO_MANIFEST_DIR")));
     let check_lib = |lib: &str, fetch_os: &str| {
         if !std::path::Path::new(lib).is_dir() {
             println!("cargo:warning=OpenVINO SDK not found at {lib}. Run `./deploy/fetch.sh {fetch_os} --ov-only` (or set OPENVINO_INSTALL_DIR).");

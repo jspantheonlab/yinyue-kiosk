@@ -10,9 +10,14 @@ use std::sync::Mutex;
 use talechime_qwen3_tts::{audio::load_wav, Language, Qwen3TTS, SynthesisOptions, VoiceClonePrompt};
 use tokenizers::Tokenizer;
 
-// Serialize Metal command-buffer submissions between LLM and TTS to avoid cross-thread GPU contention.
-static METAL_LOCK: Mutex<()> = Mutex::new(());
+// Serialize Metal command-buffer submissions across LLM, TTS, Wav2Lip, and ASR to prevent GPU contention.
+pub(crate) static METAL_LOCK: Mutex<()> = Mutex::new(());
 static SEED_SEQ: AtomicU64 = AtomicU64::new(42);
+
+/// Metal GPU on physical Apple Silicon (macOS / iPhone 15 Pro Max / iPhone Duo), falling back to CPU on iOS Simulator.
+pub(crate) fn metal_device() -> Device {
+    Device::new_metal(0).unwrap_or(Device::Cpu)
+}
 
 pub const DEFAULT_LLM_GGUF: &str = "models/Qwen3-1.7B-Q4_K_M.gguf";
 pub const DEFAULT_LLM_TOKENIZER: &str = "models/Qwen3-1.7B-tokenizer.json";
@@ -46,7 +51,7 @@ fn format_qwen3_chat(messages: &serde_json::Value) -> String {
 impl MetalLlm {
     pub fn new(gguf_path: &str, tok_path: &str) -> Result<Self> {
         let _guard = METAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let device = Device::new_metal(0).context("Metal GPU device")?;
+        let device = metal_device();
         let mut f = std::fs::File::open(gguf_path).with_context(|| format!("opening {gguf_path}"))?;
         let ct = gguf_file::Content::read(&mut f).with_context(|| format!("reading GGUF {gguf_path}"))?;
         let mut model = ModelWeights::from_gguf(ct, &mut f, &device).context("loading Qwen3 GGUF on Metal")?;
@@ -122,7 +127,7 @@ pub struct MetalTts {
 impl MetalTts {
     pub fn new(model_dir: &str, ref_wav: &str, ref_text: &str, lang: &str) -> Result<Self> {
         let _guard = METAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let device = Device::new_metal(0).context("Metal GPU device")?;
+        let device = metal_device();
         let tts = Qwen3TTS::from_pretrained(model_dir, device).with_context(|| format!("loading Qwen3-TTS from {model_dir}"))?;
         let ref_audio = load_wav(ref_wav).with_context(|| format!("loading voice ref {ref_wav}"))?;
         let prompt = tts
@@ -140,13 +145,17 @@ impl MetalTts {
 
     fn speak_inner(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
         let mut opts = SynthesisOptions::default();
+        // Tighter sampling keeps younger-age 銀月 voice timbre consistent across sentences.
+        opts.temperature = 0.7;
+        opts.top_p = 0.9;
+        opts.top_k = 30;
         // Cap codec frames (12.5 Hz, ~5 frames/char + 32 base) to avoid runaway silence tails.
         opts.max_length = (32 + 5 * text.chars().count()).min(450);
         let audio = self
             .tts
             .synthesize_voice_clone(text, &self.prompt, self.lang, Some(opts))
             .context("Metal Qwen3-TTS synthesis")?;
-        Ok((crate::genai::trim_silence(audio.samples, audio.sample_rate), audio.sample_rate))
+        Ok((crate::trim_silence(audio.samples, audio.sample_rate), audio.sample_rate))
     }
 
     pub fn speak(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
