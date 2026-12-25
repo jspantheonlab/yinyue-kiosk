@@ -4,3 +4,4 @@
 /dist
 /logs
 /cache
+__pycache__/

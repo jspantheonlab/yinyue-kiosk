@@ -51,9 +51,8 @@ hf_tree() { # hf_tree <repo> <rev> <dest_dir> [subdir]  (pure curl+grep+sed, zer
   local url="https://huggingface.co/api/models/$repo/tree/$rev${sub:+/$sub}"
   local paths
   paths=$(curl -fsSL --retry 3 "$url" \
-    | grep -oE '"type":"file"[^}]*"path":"[^"]+"|"path":"[^"]+"[^}]*"type":"file"' \
-    | grep -oE '"path":"[^"]+"' \
-    | sed 's/^"path":"//;s/"$//')
+    | grep -oE '"type":"[a-z]+"|"path":"[^"]+"' | paste - - \
+    | grep '^"type":"file"' | sed 's/.*"path":"//;s/"$//')   # LFS entries nest an object, so pair type+path in order
   local f
   for f in $paths; do
     case "$f" in .gitattributes|README.md|LICENSE|*.md) continue ;; esac

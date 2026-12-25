@@ -119,11 +119,15 @@ elif [ "$UNAME_S" = Linux ]; then
     fail "pkg-config missing  ->  $APT_HINT"
   else
     MISSING_LIBS=""
-    for lib in alsa fontconfig openssl wayland-client xkbcommon vulkan; do
+    for lib in alsa fontconfig openssl wayland-client xkbcommon; do
       if ! pkg-config --exists "$lib" 2>/dev/null; then
         MISSING_LIBS="${MISSING_LIBS:+$MISSING_LIBS, }$lib"
       fi
     done
+    # GPUI loads Vulkan at runtime (ash/libloading): only libvulkan.so.1 is needed, not the headers
+    if ! pkg-config --exists vulkan 2>/dev/null && ! ldconfig -p 2>/dev/null | grep 'libvulkan\.so\.1' >/dev/null; then
+      MISSING_LIBS="${MISSING_LIBS:+$MISSING_LIBS, }vulkan (libvulkan1)"
+    fi
     if [ -z "$MISSING_LIBS" ]; then ok "Linux dev libraries (alsa, fontconfig, openssl, wayland-client, xkbcommon, vulkan)"
     else fail "Missing Linux dev libs ($MISSING_LIBS)  ->  $APT_HINT"; fi
   fi
