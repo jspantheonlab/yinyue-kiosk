@@ -1,6 +1,6 @@
 //! Startup prerequisite and environment diagnostics: OpenVINO runtime & smart device selection,
 //! writable model cache, required models/assets/voice files, audio devices, web port, and system RAM.
-use crate::bundle::{self, GsvPaths};
+use crate::bundle;
 use cpal::traits::{DeviceTrait, HostTrait};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -65,16 +65,6 @@ impl Report {
         crate::log!("=== summary: {oks} ok, {warns} warn, {fails} fail ===");
     }
 }
-
-const GSV_REQUIRED_FILES: &[&str] = &[
-    "pretrained_models/chinese-hubert-base/pytorch_model.bin",
-    "pretrained_models/chinese-roberta-wwm-ext-large/pytorch_model.bin",
-    "pretrained_models/s1v3.ckpt",
-    "pretrained_models/v2Pro/s2Gv2Pro.pth",
-    "pretrained_models/sv/pretrained_eres2netv2w24s4ep4.ckpt",
-    "pretrained_models/fast_langdetect/lid.176.bin",
-    "text/G2PWModel/g2pW.onnx",
-];
 
 const MIN_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -218,7 +208,7 @@ fn check_vad() -> Check {
             name: "Voice activity (VAD)",
             status: Status::Warn,
             detail: format!("missing {path}; using energy RMS fallback"),
-            hint: Some("Run python3 tools/convert_silero_vad.py for neural VAD".into()),
+            hint: Some("Run deploy/fetch.sh to download Silero VAD v5".into()),
         }
     }
 }
@@ -284,37 +274,6 @@ fn check_voice_ref(wav_path: &str) -> Vec<String> {
     missing
 }
 
-fn check_gsv(gsv: &GsvPaths, voice_wav: &str) -> Check {
-    let mut missing = Vec::new();
-    if !gsv.python.is_file() {
-        missing.push(gsv.python.display().to_string());
-    }
-    let api = gsv.dir.join("api_v2.py");
-    if !non_empty_file(&api) {
-        missing.push(api.display().to_string());
-    }
-    if !non_empty_file(&gsv.config) {
-        missing.push(gsv.config.display().to_string());
-    }
-    let base = gsv.dir.join("GPT_SoVITS");
-    for rel in GSV_REQUIRED_FILES {
-        if !non_empty_file(&base.join(rel)) {
-            missing.push(format!("GPT_SoVITS/{rel}"));
-        }
-    }
-    missing.extend(check_voice_ref(voice_wav));
-    if missing.is_empty() {
-        Check { name: "Voice / TTS", status: Status::Ok, detail: format!("GPT-SoVITS ({})", gsv.dir.display()), hint: None }
-    } else {
-        Check {
-            name: "Voice / TTS",
-            status: Status::Fail,
-            detail: format!("incomplete GPT-SoVITS setup, missing: {}", missing.join(", ")),
-            hint: Some("Run deploy/fetch.sh to download GPT-SoVITS weights and reference voice".into()),
-        }
-    }
-}
-
 fn check_tts_model(dir_path: &str, voice_wav: &str) -> Check {
     let dir = Path::new(dir_path);
     let has_xml = dir.is_dir()
@@ -325,7 +284,7 @@ fn check_tts_model(dir_path: &str, voice_wav: &str) -> Check {
         return Check {
             name: "Voice / TTS",
             status: Status::Fail,
-            detail: format!("no bundled gsv/, no TTS_URL, and no OpenVINO TTS model in {dir_path}"),
+            detail: format!("no TTS_URL and no OpenVINO TTS model in {dir_path}"),
             hint: Some("Run deploy/fetch.sh, set TTS_URL, or set TTS_MODEL".into()),
         };
     }
@@ -539,7 +498,7 @@ pub fn run(avatar: &str) -> Report {
     };
 
     // 3. Required models & assets
-    let use_mlx = bundle::use_mlx();
+    let use_metal = bundle::use_metal();
     let llm_url = crate::env("LLM_URL", "");
     checks.push(check_w2l(&crate::env("W2L_MODEL", "models/wav2lip_gan.xml")));
     if !llm_url.trim().is_empty() {
@@ -550,11 +509,12 @@ pub fn run(avatar: &str) -> Report {
                 name: "LLM model",
                 status: Status::Fail,
                 detail: "LLM_URL must start with http://".into(),
-                hint: Some("Set LLM_URL=http://127.0.0.1:9890/v1/chat/completions".into()),
+                hint: Some("Set LLM_URL=http://127.0.0.1:8080/v1/chat/completions".into()),
             });
         }
-    } else if use_mlx {
-        checks.push(Check { name: "LLM model", status: Status::Ok, detail: "Apple Silicon MLX Metal GPU".into(), hint: None });
+    } else if use_metal {
+        let gguf = crate::env("METAL_LLM_MODEL", "models/Qwen3-1.7B-Q4_K_M.gguf");
+        checks.push(Check { name: "LLM model", status: Status::Ok, detail: format!("Rust Metal GPU ({gguf})"), hint: None });
     } else {
         checks.push(check_llm(&crate::env("LLM_MODEL", "models/Qwen3-1.7B-int4-ov")));
     }
@@ -594,10 +554,11 @@ pub fn run(avatar: &str) -> Report {
                 hint: Some("Set TTS_URL=http://127.0.0.1:9880/tts and provide VOICE ref .wav + .txt".into()),
             });
         }
-    } else if use_mlx {
+    } else if use_metal {
         let missing = check_voice_ref(&voice_wav);
         if missing.is_empty() {
-            checks.push(Check { name: "Voice / TTS", status: Status::Ok, detail: "Apple Silicon MLX Qwen3-TTS (Metal GPU)".into(), hint: None });
+            let dir = crate::env("METAL_TTS_MODEL", "models/Qwen3-TTS-12Hz-0.6B-Base");
+            checks.push(Check { name: "Voice / TTS", status: Status::Ok, detail: format!("Rust Metal Qwen3-TTS ({dir})"), hint: None });
         } else {
             checks.push(Check {
                 name: "Voice / TTS",
@@ -606,10 +567,8 @@ pub fn run(avatar: &str) -> Report {
                 hint: Some("Provide VOICE ref .wav and matching .txt transcript".into()),
             });
         }
-    } else if let Some(gsv) = bundle::find_gsv() {
-        checks.push(check_gsv(&gsv, &voice_wav));
     } else {
-        checks.push(check_tts_model(&crate::env("TTS_MODEL", "models/Kokoro-82M-int8-ov"), &voice_wav));
+        checks.push(check_tts_model(&crate::default_tts_model(), &voice_wav));
     }
 
     // 5. Audio devices
@@ -696,7 +655,6 @@ pub fn run(avatar: &str) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tmp_dir(label: &str) -> PathBuf {
@@ -787,81 +745,9 @@ mod tests {
     }
 
     #[test]
-    fn gsv_file_check_catches_missing_weights() {
-        let d = tmp_dir("gsv");
-        let py = d.join("python3");
-        let cfg = d.join("tts.yaml");
-        let wav = d.join("ref.wav");
-        let txt = d.join("ref.txt");
-        let gsv = GsvPaths { dir: d.join("GPT-SoVITS"), python: py.clone(), config: cfg.clone() };
-        std::fs::create_dir_all(gsv.dir.join("GPT_SoVITS")).unwrap();
-        std::fs::write(&py, b"py").unwrap();
-        std::fs::write(&cfg, b"custom:").unwrap();
-        std::fs::write(gsv.dir.join("api_v2.py"), b"# api").unwrap();
-        std::fs::write(&wav, b"RIFF").unwrap();
-        std::fs::write(&txt, b"hello").unwrap();
-
-        // Missing all 7 pretrained files -> Fail
-        let c = check_gsv(&gsv, &wav.to_string_lossy());
-        assert_eq!(c.status, Status::Fail);
-        assert!(c.detail.contains("s1v3.ckpt"));
-
-        // Populate all 7 -> Ok
-        for rel in GSV_REQUIRED_FILES {
-            let p = gsv.dir.join("GPT_SoVITS").join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, b"data").unwrap();
-        }
-        assert_eq!(check_gsv(&gsv, &wav.to_string_lossy()).status, Status::Ok);
-
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn p_core_count_and_cpu_list_parsing() {
-        assert_eq!(bundle::parse_cpu_list("0-7"), Some(8));
-        assert_eq!(bundle::parse_cpu_list("0,2,4,6"), Some(4));
-        assert_eq!(bundle::parse_cpu_list("0-3, 8-11"), Some(8));
-        assert_eq!(bundle::parse_cpu_list(""), None);
-        assert_eq!(bundle::parse_cpu_list("7-2"), None);
-        assert_eq!(bundle::parse_cpu_list("nope"), None);
-        #[cfg(target_os = "macos")]
-        assert!(bundle::p_core_count().is_some_and(|n| n >= 1));
-    }
-
-    #[test]
     fn meminfo_parsing() {
         let sample = "MemTotal:       16384000 kB\nMemFree:         1000000 kB\n";
         assert_eq!(parse_meminfo_bytes(sample), Some(16_384_000 * 1024));
         assert_eq!(parse_meminfo_bytes("MemFree: 100 kB\n"), None);
-    }
-
-    #[test]
-    fn gsv_port_probing_and_ephemeral_port() {
-        let free = bundle::pick_free_port().unwrap();
-        assert!(free > 0);
-        assert_eq!(bundle::probe_gsv_port(free), bundle::PortState::Free);
-
-        let serve_once = |body: &'static str| -> (u16, std::thread::JoinHandle<()>) {
-            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let port = l.local_addr().unwrap().port();
-            let h = std::thread::spawn(move || {
-                if let Ok((mut s, _)) = l.accept() {
-                    let mut req = [0u8; 512];
-                    let _ = s.read(&mut req);
-                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                    let _ = s.write_all(resp.as_bytes());
-                }
-            });
-            (port, h)
-        };
-
-        let (gsv_port, h1) = serve_once(r#"{"openapi":"3.1.0","paths":{"/tts":{}}}"#);
-        assert_eq!(bundle::probe_gsv_port(gsv_port), bundle::PortState::Gsv);
-        h1.join().unwrap();
-
-        let (other_port, h2) = serve_once(r#"{"status":"unrelated"}"#);
-        assert_eq!(bundle::probe_gsv_port(other_port), bundle::PortState::Busy);
-        h2.join().unwrap();
     }
 }

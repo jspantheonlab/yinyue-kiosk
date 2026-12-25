@@ -5,6 +5,8 @@ mod bundle;
 mod genai;
 mod lipsync;
 mod mel;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
 mod native;
 mod ov;
 mod prereq;
@@ -29,6 +31,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const CHUNK: usize = mel::SR as usize / 10; // feed audio in 100 ms pieces, like a streaming TTS would
+
+pub(crate) fn default_tts_model() -> String {
+    if let Ok(v) = std::env::var("TTS_MODEL") {
+        if !v.trim().is_empty() {
+            return v;
+        }
+    }
+    if std::path::Path::new("models/Qwen3-TTS-0.6B-Base-ov/openvino_talker_model.xml").is_file() {
+        "models/Qwen3-TTS-0.6B-Base-ov".into()
+    } else {
+        "models/Kokoro-82M-int8-ov".into()
+    }
+}
 
 pub(crate) fn env(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.into())
@@ -182,10 +197,9 @@ fn main() -> Result<()> {
                         }
                     }
                 };
-                match load_models(av, &report.devices, None, &|s, st| loader.step(s, st), &|v| loader.set_voice(v), &|| loader.is_stopped()) {
+                match load_models(av, &report.devices, None, &|s, st| loader.step(s, st), &|| loader.is_stopped()) {
                     Ok(app) => {
                         if loader.is_stopped() {
-                            loader.clear_voice();
                             return;
                         }
                         if port != "0" && !web_started.swap(true, Ordering::SeqCst) {
@@ -199,7 +213,6 @@ fn main() -> Result<()> {
                         loader.ready(app);
                     }
                     Err(e) => {
-                        loader.clear_voice();
                         if !loader.is_stopped() {
                             let msg = format!("{e:#}");
                             crate::log!("startup failed: {msg}");
@@ -407,6 +420,8 @@ pub struct App {
 
 enum LlmBackend {
     Ov(genai::Llm),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::MetalLlm),
     Http { url: String, model: String, api_key: String },
 }
 
@@ -414,6 +429,8 @@ impl LlmBackend {
     fn chat(&mut self, messages: &serde_json::Value, max_new_tokens: usize, on_text: impl FnMut(&str) -> bool) -> Result<()> {
         match self {
             LlmBackend::Ov(llm) => llm.chat(messages, max_new_tokens, on_text),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            LlmBackend::Metal(llm) => llm.chat(messages, max_new_tokens, on_text),
             LlmBackend::Http { url, model, api_key } => http_chat_stream(url, model, api_key, messages, max_new_tokens, on_text),
         }
     }
@@ -466,9 +483,11 @@ fn encode_wav_16k(pcm: &[f32]) -> Result<Vec<u8>> {
     Ok(buf.into_inner())
 }
 
-/// Text-to-speech: an OpenVINO model in-process, or a GPT-SoVITS api_v2 service (TTS_URL, see tools/gsv_serve.sh).
+/// Text-to-speech: OpenVINO in-process, Apple Silicon Candle Metal in-process, or an optional external HTTP TTS service (`TTS_URL`).
 enum Speaker {
     Ov(genai::Tts, genai::Voice),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Metal(metal::MetalTts),
     Http { url: String, req: serde_json::Value },
 }
 
@@ -476,6 +495,8 @@ impl Speaker {
     fn speak(&mut self, text: &str) -> Result<(Vec<f32>, u32)> {
         match self {
             Speaker::Ov(tts, voice) => tts.speak(text, voice),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Speaker::Metal(tts) => tts.speak(text),
             Speaker::Http { url, req } => {
                 req["text"] = text.into();
                 let (pcm, sr) = read_wav(&http_post(url, &req.to_string())?)?;
@@ -570,7 +591,7 @@ fn parse_sse_line(line: &str) -> Result<Option<String>> {
     Ok(Some(piece))
 }
 
-/// Streaming OpenAI-compatible `/v1/chat/completions` client (works with `mlx_serve.py`, `mlx-lm`, `llama-server`, `ollama`).
+/// Streaming OpenAI-compatible `/v1/chat/completions` client (works with `llama-server`, `ollama`, `vllm`, etc.).
 fn http_chat_stream(
     url: &str,
     model: &str,
@@ -674,14 +695,12 @@ fn http_chat_stream(
     Ok(())
 }
 
-/// Mandarin voice: TTS_LANG=chinese, the default when using an HTTP voice service (TTS_URL or bundled GPT-SoVITS).
-fn zh_voice(has_http_tts: bool) -> bool {
-    env("TTS_LANG", if has_http_tts { "chinese" } else { "" }) == "chinese"
+/// Mandarin voice: TTS_LANG=chinese, the default for voice-cloning backends (Metal Qwen3-TTS, OpenVINO Qwen3-TTS, or HTTP TTS).
+fn zh_voice(default_zh: bool) -> bool {
+    env("TTS_LANG", if default_zh { "chinese" } else { "" }) == "chinese"
 }
 
-/// `tts_url` set: GPT-SoVITS service cloning VOICE (default assets/voice/ref.wav, transcript in ref.txt, TTS_LANG zh).
-/// Otherwise Kokoro with a stock voice (VOICE=voices/*.bin), or a Qwen3-TTS Base folder cloning VOICE=<ref.wav>
-/// (24 kHz mono, transcript in <ref.txt> next to it; TTS_LANG e.g. chinese, default auto-detect).
+/// `tts_url` set: external HTTP TTS service cloning VOICE. Otherwise OpenVINO Kokoro or Qwen3-TTS Base voice clone.
 fn tts(dir: &str, device: &str, tts_url: Option<&str>, cache_dir: Option<&str>) -> Result<Speaker> {
     let wav = env("VOICE", "assets/voice/ref.wav");
     let transcript = || std::fs::read_to_string(std::path::Path::new(&wav).with_extension("txt")).with_context(|| format!("transcript for {wav}"));
@@ -697,7 +716,7 @@ fn tts(dir: &str, device: &str, tts_url: Option<&str>, cache_dir: Option<&str>) 
             "media_type": "wav"
         });
         let mut sp = Speaker::Http { url: url.to_string(), req };
-        sp.speak("你好。").context("TTS service warm-up")?; // also caches the reference on the service
+        sp.speak("你好。").context("TTS service warm-up")?;
         return Ok(sp);
     }
     let engine = genai::Tts::new(dir, device, cache_dir)?;
@@ -706,7 +725,8 @@ fn tts(dir: &str, device: &str, tts_url: Option<&str>, cache_dir: Option<&str>) 
     }
     let (pcm, sr) = read_wav(&std::fs::read(&wav)?)?;
     let pcm = resample(&pcm, sr, 24000);
-    let voice = genai::CloneVoice::new(&engine, &pcm, transcript()?.trim(), &env("TTS_LANG", ""))?;
+    let lang = env("TTS_LANG", "chinese");
+    let voice = genai::CloneVoice::new(&engine, &pcm, transcript()?.trim(), &lang)?;
     Ok(Speaker::Ov(engine, genai::Voice::Clone(voice)))
 }
 
@@ -715,61 +735,31 @@ async fn serve(avatar: &str, port: &str) -> Result<()> {
     let report = prereq::run(avatar);
     report.print();
     let av = Arc::new(Avatar::load(avatar)?);
-    let voice: Arc<Mutex<Option<bundle::Voice>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
-    let (voice_cb, stop_cb) = (voice.clone(), stop.clone());
-    let mut load = tokio::task::spawn_blocking(move || {
-        load_models(
-            av,
-            &report.devices,
-            None,
-            &|_, _| {},
-            &|v| {
-                let mut slot = voice_cb.lock().unwrap();
-                if stop_cb.load(Ordering::SeqCst) {
-                    drop(v);
-                } else {
-                    *slot = Some(v);
-                }
-            },
-            &|| stop_cb.load(Ordering::SeqCst),
-        )
-    });
+    let stop_cb = stop.clone();
+    let mut load = tokio::task::spawn_blocking(move || load_models(av, &report.devices, None, &|_, _| {}, &|| stop_cb.load(Ordering::SeqCst)));
     let app = tokio::select! {
-        loaded = &mut load => match loaded? {
-            Ok(a) => a,
-            Err(e) => {
-                drop(voice.lock().unwrap().take());
-                bundle::shutdown_voice();
-                return Err(e);
-            }
-        },
+        loaded = &mut load => loaded??,
         _ = shutdown_signal() => {
             stop.store(true, Ordering::SeqCst);
-            drop(voice.lock().unwrap().take());
-            bundle::shutdown_voice();
             drop(_otel);
             std::process::exit(0);
         }
     };
-    let res = tokio::select! {
+    tokio::select! {
         r = serve_app(app, port) => r,
         _ = shutdown_signal() => Ok(()),
-    };
-    drop(voice.lock().unwrap().take());
-    bundle::shutdown_voice();
-    res
+    }
 }
 
-/// Load every model using resolved `dev` and optional explicit `tts_url` (no `set_var`, keeps `av.canvas` lazy).
-/// On Apple Silicon with MLX installed (`BACKEND=auto|mlx`), runs unified MLX Metal GPU server (LLM + Qwen3-TTS)
-/// in parallel with OpenVINO CPU Wav2Lip + SenseVoiceSmall ASR. Otherwise runs OpenVINO + GPT-SoVITS in parallel.
+/// Load every model in-process (zero Python, zero child services), keeping `av.canvas` lazy.
+/// On Apple Silicon with Metal weights present (`BACKEND=auto|metal`), loads Candle Metal GPU Qwen3 + Qwen3-TTS
+/// in parallel with OpenVINO CPU Wav2Lip + SenseVoiceSmall. Otherwise runs all models on OpenVINO GenAI.
 pub fn load_models(
     av: Arc<Avatar>,
     dev: &prereq::Devices,
     tts_url: Option<String>,
     on_step: &(impl Fn(native::Step, native::StepState) + Sync),
-    on_voice: &(impl Fn(bundle::Voice) + Sync),
     stopped: &(impl Fn() -> bool + Sync),
 ) -> Result<Arc<App>> {
     let t_all = std::time::Instant::now();
@@ -785,7 +775,7 @@ pub fn load_models(
             "models/whisper-small-int8-ov".into()
         }
     };
-    let tts_model = env("TTS_MODEL", "models/Kokoro-82M-int8-ov");
+    let tts_model = default_tts_model();
     let tts_dev = prereq::resolve_device(&env("TTS_DEVICE", "CPU"), &dev.available, &["CPU", "GPU"]).0;
     let cache_dir = dev.cache_dir.as_deref();
     let explicit_tts_url = tts_url.filter(|u| !u.trim().is_empty()).or_else(|| {
@@ -800,8 +790,6 @@ pub fn load_models(
         let u = env("ASR_URL", "");
         (!u.trim().is_empty()).then_some(u)
     };
-    let use_mlx = explicit_tts_url.is_none() && explicit_llm_url.is_none() && bundle::use_mlx();
-    let has_gsv = !use_mlx && explicit_tts_url.is_none() && bundle::find_gsv().is_some();
     let abort = AtomicBool::new(false);
     let cancelled = || stopped() || abort.load(Ordering::Relaxed);
 
@@ -815,37 +803,35 @@ pub fn load_models(
         Ok(AsrBackend::Whisper(genai::Whisper::new(&asr_model, &dev.asr, cache_dir)?))
     };
 
-    if use_mlx {
-        let (mlx_res, ov_res) = std::thread::scope(|s| {
-            let mlx_h = s.spawn(|| -> Result<(LlmBackend, Speaker)> {
-                on_step(native::Step::Llm, native::StepState::Running("Starting Apple Silicon MLX GPU…".into()));
-                on_step(native::Step::Voice, native::StepState::Running("Starting MLX Qwen3-TTS…".into()));
-                let started = bundle::start_mlx().inspect_err(|e| {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if explicit_tts_url.is_none() && explicit_llm_url.is_none() && bundle::use_metal() {
+        let (metal_res, ov_res) = std::thread::scope(|s| {
+            let metal_h = s.spawn(|| -> Result<(LlmBackend, Speaker)> {
+                on_step(native::Step::Llm, native::StepState::Running("Loading Qwen3 LLM (Rust Metal GPU)…".into()));
+                let t = std::time::Instant::now();
+                let gguf = env("METAL_LLM_MODEL", metal::DEFAULT_LLM_GGUF);
+                let tok = env("METAL_LLM_TOKENIZER", metal::DEFAULT_LLM_TOKENIZER);
+                let llm = metal::MetalLlm::new(&gguf, &tok).inspect_err(|e| {
                     abort.store(true, Ordering::Relaxed);
                     on_step(native::Step::Llm, native::StepState::Failed(format!("{e:#}")));
-                    on_step(native::Step::Voice, native::StepState::Failed(format!("{e:#}")));
                 })?;
-                let Some((guard, base_url)) = started else {
-                    bail!("MLX runtime unavailable");
-                };
-                if let Some(v) = guard {
-                    on_voice(v);
-                }
-                on_step(native::Step::Llm, native::StepState::Done("LLM ready (MLX Metal GPU)".into()));
-                on_step(native::Step::Voice, native::StepState::Running("Warming up MLX voice…".into()));
+                crate::log!("llm loaded in {:.1}s (Rust Metal GPU)", t.elapsed().as_secs_f32());
+                on_step(native::Step::Llm, native::StepState::Done("LLM ready (Rust Metal GPU)".into()));
+
+                on_step(native::Step::Voice, native::StepState::Running("Loading Qwen3-TTS (Rust Metal GPU)…".into()));
                 let t = std::time::Instant::now();
-                let sp = tts(&tts_model, &tts_dev, Some(&format!("{base_url}/tts")), cache_dir).inspect_err(|e| {
+                let tts_dir = env("METAL_TTS_MODEL", metal::DEFAULT_TTS_DIR);
+                let wav = env("VOICE", "assets/voice/ref.wav");
+                let ref_txt = std::fs::read_to_string(std::path::Path::new(&wav).with_extension("txt"))
+                    .with_context(|| format!("transcript for {wav}"))?;
+                let lang = env("TTS_LANG", "chinese");
+                let sp = metal::MetalTts::new(&tts_dir, &wav, &ref_txt, &lang).inspect_err(|e| {
                     abort.store(true, Ordering::Relaxed);
                     on_step(native::Step::Voice, native::StepState::Failed(format!("{e:#}")));
                 })?;
-                crate::log!("voice warmup ready in {:.1}s (MLX Metal GPU)", t.elapsed().as_secs_f32());
-                on_step(native::Step::Voice, native::StepState::Done("Voice ready (MLX Metal GPU)".into()));
-                let llm = LlmBackend::Http {
-                    url: format!("{base_url}/v1/chat/completions"),
-                    model: env("LLM_API_MODEL", ""),
-                    api_key: String::new(),
-                };
-                Ok((llm, sp))
+                crate::log!("tts loaded + warmed in {:.1}s (Rust Metal GPU)", t.elapsed().as_secs_f32());
+                on_step(native::Step::Voice, native::StepState::Done("Voice ready (Rust Metal GPU)".into()));
+                Ok((LlmBackend::Metal(llm), Speaker::Metal(sp)))
             });
 
             let ov_h = s.spawn(|| -> Result<Option<(Engine, AsrBackend)>> {
@@ -871,9 +857,9 @@ pub fn load_models(
                 Ok(Some((eng, asr)))
             });
 
-            (mlx_h.join().unwrap(), ov_h.join().unwrap())
+            (metal_h.join().unwrap(), ov_h.join().unwrap())
         });
-        let (llm, speaker) = mlx_res?;
+        let (llm, speaker) = metal_res?;
         let Some((eng, asr)) = ov_res? else {
             bail!("startup cancelled");
         };
@@ -886,52 +872,30 @@ pub fn load_models(
             asr: Mutex::new(asr),
             tts: Mutex::new(speaker),
             devices: dev.clone(),
-            tts_device: "MLX".into(),
+            tts_device: "Metal".into(),
             zh: zh_voice(true),
         });
-        crate::log!("models loaded in {:.1}s (MLX Metal GPU + {})", t_all.elapsed().as_secs_f32(), dev.ov);
+        crate::log!("models loaded in {:.1}s (Rust Metal GPU + {})", t_all.elapsed().as_secs_f32(), dev.ov);
         return Ok(app);
     }
 
+    let is_ov_clone = explicit_tts_url.is_none() && std::path::Path::new(&tts_model).join("openvino_talker_model.xml").is_file();
     let (voice_res, ov_res) = std::thread::scope(|s| {
-        let voice_h = s.spawn(|| -> Result<Option<(Speaker, bool)>> {
-            if let Some(url) = &explicit_tts_url {
-                on_step(native::Step::Voice, native::StepState::Running("Warming up voice…".into()));
-                let t = std::time::Instant::now();
-                let sp = tts(&tts_model, &tts_dev, Some(url.as_str()), cache_dir).inspect_err(|e| {
-                    abort.store(true, Ordering::Relaxed);
-                    on_step(native::Step::Voice, native::StepState::Failed(format!("{e:#}")));
-                })?;
-                crate::log!("voice warmup ready in {:.1}s", t.elapsed().as_secs_f32());
-                on_step(native::Step::Voice, native::StepState::Done("Voice ready".into()));
-                return Ok(Some((sp, true)));
-            }
-            if !has_gsv {
-                return Ok(None);
-            }
-            on_step(native::Step::Voice, native::StepState::Running("Starting voice service…".into()));
-            let started = bundle::start_voice().inspect_err(|e| {
-                abort.store(true, Ordering::Relaxed);
-                on_step(native::Step::Voice, native::StepState::Failed(format!("{e:#}")));
-            })?;
-            let Some((guard, url)) = started else {
-                return Ok(None);
+        let voice_h = s.spawn(|| -> Result<Speaker> {
+            let label = if explicit_tts_url.is_some() {
+                "Warming up voice service…".into()
+            } else {
+                format!("Loading voice model ({tts_dev})…")
             };
-            if let Some(v) = guard {
-                on_voice(v);
-            }
-            if cancelled() {
-                return Ok(None);
-            }
-            on_step(native::Step::Voice, native::StepState::Running("Warming up voice…".into()));
+            on_step(native::Step::Voice, native::StepState::Running(label));
             let t = std::time::Instant::now();
-            let sp = tts(&tts_model, &tts_dev, Some(&url), cache_dir).inspect_err(|e| {
+            let sp = tts(&tts_model, &tts_dev, explicit_tts_url.as_deref(), cache_dir).inspect_err(|e| {
                 abort.store(true, Ordering::Relaxed);
                 on_step(native::Step::Voice, native::StepState::Failed(format!("{e:#}")));
             })?;
-            crate::log!("voice warmup ready in {:.1}s", t.elapsed().as_secs_f32());
-            on_step(native::Step::Voice, native::StepState::Done("Voice ready".into()));
-            Ok(Some((sp, true)))
+            crate::log!("tts loaded in {:.1}s ({})", t.elapsed().as_secs_f32(), if explicit_tts_url.is_some() { "HTTP" } else { tts_dev.as_str() });
+            on_step(native::Step::Voice, native::StepState::Done(format!("Voice ready ({tts_dev})")));
+            Ok(sp)
         });
 
         let ov_h = s.spawn(|| -> Result<Option<(Engine, AsrBackend, LlmBackend)>> {
@@ -979,27 +943,10 @@ pub fn load_models(
         (voice_h.join().unwrap(), ov_h.join().unwrap())
     });
 
-    let voice_opt = voice_res?;
+    let speaker = voice_res?;
     let Some((eng, asr, llm)) = ov_res? else {
         bail!("startup cancelled");
     };
-    let (speaker, has_http_tts) = match voice_opt {
-        Some(pair) => pair,
-        None => {
-            if cancelled() {
-                bail!("startup cancelled");
-            }
-            on_step(native::Step::Voice, native::StepState::Running(format!("Loading voice model ({tts_dev})…")));
-            let t = std::time::Instant::now();
-            let sp = tts(&tts_model, &tts_dev, None, cache_dir).inspect_err(|e| {
-                on_step(native::Step::Voice, native::StepState::Failed(format!("{e:#}")));
-            })?;
-            crate::log!("tts loaded in {:.1}s ({tts_dev})", t.elapsed().as_secs_f32());
-            on_step(native::Step::Voice, native::StepState::Done(format!("Voice ready ({tts_dev})")));
-            (sp, false)
-        }
-    };
-
     let idle_jpeg = av.jpeg(0).to_vec();
     let app = Arc::new(App {
         eng: Mutex::new(eng),
@@ -1010,7 +957,7 @@ pub fn load_models(
         tts: Mutex::new(speaker),
         devices: dev.clone(),
         tts_device: tts_dev,
-        zh: zh_voice(has_http_tts),
+        zh: zh_voice(explicit_tts_url.is_some() || is_ov_clone),
     });
     crate::log!("models loaded in {:.1}s", t_all.elapsed().as_secs_f32());
     Ok(app)

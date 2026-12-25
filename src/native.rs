@@ -49,11 +49,10 @@ pub enum StepState {
     Failed(String),
 }
 
-/// Handle passed to the background startup loader to stream progress, deliver the ready App, and own the Voice guard.
+/// Handle passed to the background startup loader to stream progress and deliver the ready App.
 #[derive(Clone)]
 pub struct LoaderHandle {
     tx: EvTx,
-    voice: Arc<Mutex<Option<crate::bundle::Voice>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -66,17 +65,6 @@ impl LoaderHandle {
     }
     pub fn avatar(&self, av: Arc<Avatar>) {
         let _ = self.tx.unbounded_send(Ev::Avatar(av));
-    }
-    pub fn set_voice(&self, v: crate::bundle::Voice) {
-        let mut slot = self.voice.lock().unwrap();
-        if self.stop.load(Ordering::SeqCst) {
-            drop(v);
-        } else {
-            *slot = Some(v);
-        }
-    }
-    pub fn clear_voice(&self) {
-        drop(self.voice.lock().unwrap().take());
     }
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
@@ -156,17 +144,13 @@ pub fn run(
     let mic_stream = start_mic(mic.clone()).map_err(|e| crate::log!("native: no microphone ({e:#})")).ok();
     let target_h = Arc::new(AtomicU32::new(0));
     let stop = Arc::new(AtomicBool::new(false));
-    let voice: Arc<Mutex<Option<crate::bundle::Voice>>> = Arc::new(Mutex::new(None));
     let speaker_queue = speaker.as_ref().map(|s| s.queue.clone());
 
-    // Ensure SIGTERM / SIGINT cleans up any live or starting GPT-SoVITS child process before exiting.
     {
-        let (voice, stop) = (voice.clone(), stop.clone());
+        let stop = stop.clone();
         rt.spawn(async move {
             crate::shutdown_signal().await;
             stop.store(true, Ordering::SeqCst);
-            drop(voice.lock().unwrap().take());
-            crate::bundle::shutdown_voice();
             std::process::exit(0);
         });
     }
@@ -179,7 +163,7 @@ pub fn run(
         false
     };
 
-    let loader = LoaderHandle { tx: ev_tx.clone(), voice: voice.clone(), stop: stop.clone() };
+    let loader = LoaderHandle { tx: ev_tx.clone(), stop: stop.clone() };
     let start_fn: StartFn = Arc::new(start);
     let initial_loading = report.ok();
     if initial_loading {
@@ -277,8 +261,6 @@ pub fn run(
         cx.on_window_closed(|cx| cx.quit()).detach();
     });
     stop.store(true, Ordering::SeqCst);
-    drop(voice.lock().unwrap().take()); // cleanly terminate bundled GPT-SoVITS child on window close
-    crate::bundle::shutdown_voice(); // also kills any in-flight voice child still starting up
     drop((speaker, mic_stream)); // the audio streams live as long as the window
     Ok(())
 }
@@ -797,7 +779,6 @@ impl View {
         if self.loading || self.is_ready() {
             return;
         }
-        self.loader.clear_voice();
         self.loading = true;
         self.load_err = None;
         self.show_card = true;

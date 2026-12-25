@@ -1,8 +1,6 @@
 /target
 /models
 /third_party
-/.venv
 /dist
-__pycache__/
 /logs
 /cache

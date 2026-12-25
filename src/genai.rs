@@ -380,6 +380,32 @@ mod tests {
         // 30 + 100 + 200 (2 s pause shortened) + 100 + 150 (short pause kept) + 100 + 30
         assert_eq!(out.len(), 710);
     }
+
+    #[test]
+    fn ov_qwen3_tts_clones_mandarin_voice() {
+        let dir = "models/Qwen3-TTS-0.6B-Base-ov";
+        if !std::path::Path::new(dir).join("openvino_talker_model.xml").is_file() || !std::path::Path::new("assets/voice/ref.wav").is_file() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let mut tts = super::Tts::new(dir, "CPU", None).unwrap();
+        let load_s = t0.elapsed().as_secs_f32();
+        let (pcm, sr) = crate::read_wav(&std::fs::read("assets/voice/ref.wav").unwrap()).unwrap();
+        let pcm24 = crate::resample(&pcm, sr, 24000);
+        let ref_txt = std::fs::read_to_string("assets/voice/ref.txt").unwrap();
+        let mut voice = super::Voice::Clone(super::CloneVoice::new(&tts, &pcm24, ref_txt.trim(), "chinese").unwrap());
+        let t1 = std::time::Instant::now();
+        let (out1, out_sr) = tts.speak("你好，我是银月。", &mut voice).unwrap();
+        let dt1 = t1.elapsed().as_secs_f32();
+        let t2 = std::time::Instant::now();
+        let (out2, _) = tts.speak("欢迎来到这里，请问有什么可以帮您？", &mut voice).unwrap();
+        let dt2 = t2.elapsed().as_secs_f32();
+        let dur1 = out1.len() as f32 / out_sr as f32;
+        let dur2 = out2.len() as f32 / out_sr as f32;
+        eprintln!("OV Qwen3-TTS CPU: load={load_s:.2}s | s1={dur1:.2}s in {dt1:.2}s ({:.2}x RT) | s2={dur2:.2}s in {dt2:.2}s ({:.2}x RT)", dur1 / dt1, dur2 / dt2);
+        assert!(out1.iter().any(|x| x.abs() > 0.02));
+        assert!(out2.iter().any(|x| x.abs() > 0.02));
+    }
 }
 
 /// Load a Kokoro voice file (raw f32 [510, 1, 256]).

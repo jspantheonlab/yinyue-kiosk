@@ -20,7 +20,7 @@ pub struct Avatar {
 }
 
 impl Avatar {
-    /// `json_path` from tools/prep_avatar.py ({"image", "box"}) or tools/prep_video.py ({"frames": "dir/%04d.jpg", "alpha"?, "count", "boxes"}).
+    /// Load avatar metadata (`{"image", "box"}` or `{"frames": "dir/%04d.jpg", "alpha"?, "count", "boxes"}`).
     pub fn load(json_path: &str) -> Result<Self> {
         let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(json_path)?)?;
         let dir = std::path::Path::new(json_path).parent().unwrap();

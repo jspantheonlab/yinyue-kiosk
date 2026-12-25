@@ -2,7 +2,7 @@
 # Monitoring: Grafana LGTM (Loki logs, Grafana, Tempo traces, Mimir/Prometheus metrics + an OTel collector) in one container.
 # Published on 127.0.0.1 only: OTLP/HTTP :4318 and Grafana :3000 (login required: user admin, password in
 # ~/.config/kiosk/grafana-admin-password). Tailnet access over HTTPS: sudo tailscale serve --bg --https=3000 http://127.0.0.1:3000
-# Then: OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 for ./run.sh and tools/host_metrics.py. Stop: docker rm -f kiosk-lgtm
+# Then: OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 for ./run.sh. Stop: docker rm -f kiosk-lgtm
 cd "$(dirname "$0")"
 docker rm -f kiosk-lgtm >/dev/null 2>&1
 exec docker run -d --name kiosk-lgtm --restart unless-stopped --cpuset-cpus "${KIOSK_CPUS:-8-19}" \

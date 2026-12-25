@@ -29,6 +29,13 @@ tokio = { version = "1.54.1", features = ["full"] }
 unicode-segmentation = "1.13.3"
 webrtc = "0.21"
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+candle-core = { version = "=0.11.0", features = ["metal", "accelerate"] }
+candle-nn = { version = "=0.11.0", features = ["metal"] }
+candle-transformers = { version = "=0.11.0", features = ["metal"] }
+talechime-qwen3-tts = { version = "0.4.1", features = ["metal"] }
+tokenizers = { version = "0.22.2", default-features = false, features = ["onig"] }
+
 [patch.crates-io]
 # xattr 0.2.3 (via gpui's http client) does not build with current libc on Linux: ENOATTR -> ENODATA
 xattr = { path = "patches/xattr" }

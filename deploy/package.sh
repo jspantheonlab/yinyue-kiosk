@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Build the 銀月 desktop app bundle: dist/Yinyue-<os>/ (+ .tar.zst / .zip / .tar.gz) for linux, windows or macos (Apple Silicon).
-# The bundle runs the native window (GPUI) with every model in-process, plus the GPT-SoVITS voice service with its own
-# Python, started and stopped by the app. Single-click launch on all 3 platforms (Yinyue.app, Yinyue / .desktop, Yinyue.exe).
-# usage: deploy/package.sh linux|windows|macos [--no-archive]   (inputs: deploy/fetch.sh <os>; macos builds on a Mac)
-# Needs (Windows, cross-built here): the MinGW toolchain (x86_64-w64-mingw32-gcc), the Rust x86_64-pc-windows-gnu target,
-# and the OpenVINO GenAI Windows archive in third_party/ov-win (same version as third_party/ov).
+# Build the 100% pure-Rust 銀月 desktop app bundle (zero Python): dist/Yinyue-<os>/ (+ archive) for linux, windows or macos.
+# Single native binary (GPUI) running all models in-process (Rust Metal GPU + OpenVINO on macOS; OpenVINO GenAI on Linux/Windows).
+# usage: deploy/package.sh linux|windows|macos [--no-archive]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OS=${1:?linux|windows|macos}; ARCHIVE=${2:-}
@@ -16,13 +13,11 @@ export PATH="$HOME/.cargo/bin:$PATH"
 command -v mise >/dev/null 2>&1 && eval "$(mise env -s bash)" || true
 
 OUT="dist/Yinyue-$OS"
-GSV="third_party/GPT-SoVITS"
-PY_VER=3.10
-USE_MLX=0
+USE_METAL=0
 if [ "$OS" = macos ] && [ "${MACOS_BACKEND:-auto}" != openvino ] && \
-   { [ -x third_party/mlx-venv/bin/python ] || [ -x third_party/mlx-venv/bin/python3 ]; } && \
-   [ -d models/mlx/Qwen3-1.7B-4bit ] && [ -d models/mlx/Qwen3-TTS-12Hz-0.6B-Base-8bit ]; then
-  USE_MLX=1
+   [ -s models/Qwen3-1.7B-Q4_K_M.gguf ] && [ -s models/Qwen3-1.7B-tokenizer.json ] && \
+   [ -s models/Qwen3-TTS-12Hz-0.6B-Base/model.safetensors ]; then
+  USE_METAL=1
 fi
 rm -rf "$OUT"
 
@@ -63,41 +58,40 @@ echo "== models, avatar, voice, knowledge"
 cp -L models/wav2lip_gan.{xml,bin} "$DATA/models/"
 [ -s models/silero_vad.xml ] && [ -s models/silero_vad.bin ] && cp -L models/silero_vad.{xml,bin} "$DATA/models/"
 [ -s models/sensevoice-small-int8-ov/openvino_model.xml ] && cp -RL models/sensevoice-small-int8-ov "$DATA/models/"
-if [ "$USE_MLX" = 1 ]; then
-  mkdir -p "$DATA/models/mlx"
-  cp -RL models/mlx/Qwen3-1.7B-4bit models/mlx/Qwen3-TTS-12Hz-0.6B-Base-8bit "$DATA/models/mlx/"
+if [ "$USE_METAL" = 1 ]; then
+  cp -L models/Qwen3-1.7B-Q4_K_M.gguf models/Qwen3-1.7B-tokenizer.json "$DATA/models/"
+  cp -RL models/Qwen3-TTS-12Hz-0.6B-Base "$DATA/models/"
 else
   [ -s models/esrgan_x4.xml ] && [ -s models/esrgan_x4.bin ] && cp -L models/esrgan_x4.{xml,bin} "$DATA/models/"
   cp -RL models/Qwen3-1.7B-int4-ov "$DATA/models/"
-  [ -d models/whisper-small-int8-ov ] && cp -RL models/whisper-small-int8-ov "$DATA/models/"
+  [ -d models/Qwen3-TTS-0.6B-Base-ov ] && cp -RL models/Qwen3-TTS-0.6B-Base-ov "$DATA/models/"
+  [ -d models/whisper-small-int8-ov ] && [ ! -s models/sensevoice-small-int8-ov/openvino_model.xml ] && cp -RL models/whisper-small-int8-ov "$DATA/models/"
 fi
 cp -RL assets/fox7 assets/fox7.json "$DATA/assets/"
 cp -L assets/voice/ref.wav assets/voice/ref.txt "$DATA/assets/voice/"
 cp -L assets/knowledge/fanren.md "$DATA/assets/knowledge/"
 
-if [ "$USE_MLX" = 1 ]; then
-  DEVICES='# Apple Silicon Metal GPU (MLX) handles LLM + Qwen3-TTS voice cloning; OpenVINO CPU handles Wav2Lip + SenseVoiceSmall + Silero VAD
-BACKEND=mlx
+if [ "$USE_METAL" = 1 ]; then
+  DEVICES='# 100% pure-Rust in-process Metal GPU (Qwen3-1.7B GGUF + Qwen3-TTS-0.6B-Base) + OpenVINO CPU (Wav2Lip + SenseVoiceSmall + Silero VAD)
+BACKEND=metal
 OV_DEVICE=CPU
 ASR_DEVICE=CPU
-SR_MODEL=
-# Optional MLX model overrides (local folder or Hugging Face repo id):
-# MLX_LLM_MODEL=models/mlx/Qwen3-1.7B-4bit
-# MLX_TTS_MODEL=models/mlx/Qwen3-TTS-12Hz-0.6B-Base-8bit'
+SR_MODEL='
 elif [ "$OS" = macos ]; then
-  DEVICES='# OpenVINO runs on the CPU on a Mac (no Apple GPU / Neural Engine plugin)
+  DEVICES='# OpenVINO CPU fallback on macOS
 BACKEND=openvino
 LLM_DEVICE=CPU
 OV_DEVICE=CPU
 ASR_DEVICE=CPU
-# the mouth upscaler is too slow for 25 fps on a CPU: off (a slightly softer mouth). SR_MODEL=models/esrgan_x4.xml turns it on
+TTS_DEVICE=CPU
 SR_MODEL='
 else
   DEVICES='# AUTO picks Intel NPU / GPU when present and falls back cleanly to CPU
 LLM_DEVICE=AUTO
 OV_DEVICE=AUTO
 SR_DEVICE=AUTO
-ASR_DEVICE=CPU'
+ASR_DEVICE=CPU
+TTS_DEVICE=CPU'
 fi
 cat > "$DATA/kiosk.env" <<EOF
 # Settings for the 銀月 app: KEY=VALUE, used unless the environment sets them. Devices: AUTO, CPU, GPU or NPU.
@@ -108,74 +102,7 @@ $DEVICES
 # PORT=8090            the web page for phones on the LAN (0 = off)
 # AVATAR=assets/fox7.json
 # KNOWLEDGE=assets/knowledge/fanren.md
-# Linux on a hybrid Intel CPU: keep the voice on the P-cores, e.g. TTS_CPUS=0-7
-# macOS OpenVINO fallback: TTS_THREADS defaults automatically to P-core count
 EOF
-
-if [ "$USE_MLX" = 1 ]; then
-  echo "== Apple Silicon MLX Metal GPU service (Python 3.12)"
-  mkdir -p "$DATA/mlx"
-  cp -L tools/mlx_serve.py "$DATA/mlx/mlx_serve.py"
-  VENV=$(readlink -f third_party/mlx-venv)
-  PY_BIN="$VENV/bin/python"; [ -e "$PY_BIN" ] || PY_BIN="$VENV/bin/python3"
-  BASE=$(readlink -f "$PY_BIN"); BASE=${BASE%/bin/*}
-  MLX_PY_VER=$("$PY_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
-  cp -a "$BASE" "$DATA/mlx/python"
-  if [ "$VENV" != "$BASE" ] && [ -d "$VENV/lib/python$MLX_PY_VER/site-packages" ]; then
-    chmod -R u+w "$DATA/mlx/python/lib/python$MLX_PY_VER/site-packages" 2>/dev/null || true
-    cp -a "$VENV/lib/python$MLX_PY_VER/site-packages/." "$DATA/mlx/python/lib/python$MLX_PY_VER/site-packages/"
-  fi
-  [ -x "$DATA/mlx/python/bin/python3" ] || ln -s python "$DATA/mlx/python/bin/python3"
-  find "$DATA/mlx/python" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-else
-  echo "== voice service (GPT-SoVITS + Python $PY_VER)"
-  mkdir -p "$DATA/gsv"
-  # the code and the pretrained models it uses (not the training data, the zip of G2PW, or unused checkpoints)
-  rsync -aL --exclude .git --exclude '__pycache__' --exclude 'G2PWModel_1.1.zip' --exclude 'gsv-v2final-pretrained' \
-    --exclude docs --exclude Docker --exclude '*.ipynb' "$GSV/" "$DATA/gsv/GPT-SoVITS/"
-  cp -L deploy/gsv_tts.yaml "$DATA/gsv/tts.yaml"
-  for f in \
-    pretrained_models/chinese-hubert-base/pytorch_model.bin \
-    pretrained_models/chinese-roberta-wwm-ext-large/pytorch_model.bin \
-    pretrained_models/s1v3.ckpt \
-    pretrained_models/v2Pro/s2Gv2Pro.pth \
-    pretrained_models/sv/pretrained_eres2netv2w24s4ep4.ckpt \
-    pretrained_models/fast_langdetect/lid.176.bin \
-    text/G2PWModel/g2pW.onnx; do
-    [ -s "$DATA/gsv/GPT-SoVITS/GPT_SoVITS/$f" ] || { echo "missing required GPT-SoVITS file: $f" >&2; exit 1; }
-  done
-
-  if [ "$OS" = windows ]; then
-    # python-build-standalone for Windows, packages installed for Windows (wheels only)
-    PBS=$(uv python list --all-platforms --show-urls | grep -oE "https://[^ ]*cpython-$PY_VER\.[0-9]+%2B[0-9]+-x86_64-pc-windows-msvc-install_only_stripped\.tar\.gz" | head -1)
-    [ -n "$PBS" ] || { echo "no Windows CPython $PY_VER build found" >&2; exit 1; }
-    curl -fsSL "$PBS" | tar -xz -C "$DATA/gsv"          # -> gsv/python/python.exe
-    # jieba-fast has no Windows wheels (C extension): use the pure-Python jieba behind a jieba_fast shim (same API)
-    sed 's/+cpu//' deploy/gsv-requirements.txt | grep -v '^jieba-fast==' > dist/gsv-requirements.txt
-    uv pip install --target "$DATA/gsv/python/Lib/site-packages" --python-platform x86_64-pc-windows-msvc --python-version "$PY_VER" \
-      --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
-      -r dist/gsv-requirements.txt
-    mkdir -p "$DATA/gsv/python/Lib/site-packages/jieba_fast"
-    printf 'from jieba import *  # shim: GPT-SoVITS imports jieba_fast\nfrom jieba import setLogLevel\n' > "$DATA/gsv/python/Lib/site-packages/jieba_fast/__init__.py"
-    printf 'from jieba.posseg import *\n' > "$DATA/gsv/python/Lib/site-packages/jieba_fast/posseg.py"
-    # source-only packages are built here: fine for pure Python, but anything with Linux binaries must not ship
-    if find "$DATA/gsv/python/Lib/site-packages" -name "*.so*" | grep -q .; then
-      echo "Linux-built extension modules in the Windows bundle:" >&2; find "$DATA/gsv/python/Lib/site-packages" -name "*.so*" >&2; exit 1
-    fi
-  else
-    # Handle both a uv-managed venv (symlinked to standalone CPython) and an already-standalone Python dir (or symlink to one)
-    VENV=$(readlink -f third_party/gsv-venv)
-    PY_BIN="$VENV/bin/python"; [ -e "$PY_BIN" ] || PY_BIN="$VENV/bin/python3"
-    [ -e "$PY_BIN" ] || { echo "missing third_party/gsv-venv/bin/python (run deploy/fetch.sh $OS)" >&2; exit 1; }
-    BASE=$(readlink -f "$PY_BIN"); BASE=${BASE%/bin/*}
-    cp -a "$BASE" "$DATA/gsv/python"
-    if [ "$VENV" != "$BASE" ] && [ -d "$VENV/lib/python$PY_VER/site-packages" ]; then
-      chmod -R u+w "$DATA/gsv/python/lib/python$PY_VER/site-packages" 2>/dev/null || true
-      cp -a "$VENV/lib/python$PY_VER/site-packages/." "$DATA/gsv/python/lib/python$PY_VER/site-packages/"
-    fi
-    [ -x "$DATA/gsv/python/bin/python3" ] || ln -s python "$DATA/gsv/python/bin/python3"
-  fi
-fi
 
 echo "== desktop integration ($OS)"
 if [ "$OS" = macos ]; then
@@ -191,9 +118,9 @@ if [ "$OS" = macos ]; then
   <key>CFBundleIdentifier</key>
   <string>com.pantheonlab.yinyue</string>
   <key>CFBundleVersion</key>
-  <string>0.3.0</string>
+  <string>0.4.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.0</string>
+  <string>0.4.0</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleExecutable</key>
@@ -210,7 +137,6 @@ if [ "$OS" = macos ]; then
 </plist>
 EOF
 
-  # Generate AppIcon.icns from the avatar portrait using macOS built-in sips + iconutil (zero external deps)
   if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 && [ -f assets/fox7/0001.jpg ]; then
     ICON_TMP=$(mktemp -d)
     ICONSET="$ICON_TMP/AppIcon.iconset"
@@ -227,11 +153,8 @@ EOF
     done
     iconutil -c icns "$ICONSET" -o "$DATA/AppIcon.icns"
     rm -rf "$ICON_TMP"
-  else
-    echo "note: skipping AppIcon.icns generation (sips/iconutil unavailable)"
   fi
 
-  # Ad-hoc sign the .app bundle after all resources are in place (OpenVINO/TBB dylibs are already signed by Intel)
   if command -v codesign >/dev/null 2>&1; then
     codesign --force --sign - "$APP"
   fi
@@ -254,16 +177,8 @@ EOF
   chmod +x "$OUT/Install-Yinyue.command"
 
 elif [ "$OS" = linux ]; then
-  ICON_FILE=yinyue.png
-  if ! "$DATA/gsv/python/bin/python3" -c "
-from PIL import Image
-im = Image.open('assets/fox7/0001.jpg')
-s = min(im.size); x = (im.width - s) // 2
-im.crop((x, 0, x + s, s)).resize((256, 256), Image.LANCZOS).save('$OUT/yinyue.png')
-" 2>/dev/null; then
-    cp -L assets/fox7/0001.jpg "$OUT/yinyue.jpg"
-    ICON_FILE=yinyue.jpg
-  fi
+  cp -L assets/fox7/0001.jpg "$OUT/yinyue.jpg"
+  ICON_FILE=yinyue.jpg
   cat > "$OUT/Yinyue.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -323,32 +238,26 @@ EOF
 fi
 
 cat > "$OUT/README.txt" <<'EOF'
-銀月 (Yinyue): a talking digital assistant running 100% locally.
-  - macOS (Apple Silicon): MLX Metal GPU (Qwen3-1.7B + Qwen3-TTS voice clone) + OpenVINO CPU (Wav2Lip, SenseVoiceSmall ASR, Silero VAD v5).
-  - Linux & Windows: OpenVINO (CPU / Intel GPU / NPU: Qwen3-1.7B, SenseVoiceSmall ASR, Silero VAD v5, Wav2Lip) + GPT-SoVITS voice.
+銀月 (Yinyue): a 100% pure-Rust, zero-Python talking digital assistant running completely locally.
+  - macOS (Apple Silicon): in-process Rust Metal GPU (Qwen3-1.7B + Qwen3-TTS voice clone) + OpenVINO CPU (Wav2Lip, SenseVoiceSmall ASR, Silero VAD v5).
+  - Linux & Windows: in-process OpenVINO GenAI (CPU / Intel GPU / NPU: Qwen3-1.7B, Qwen3-TTS voice clone, SenseVoiceSmall ASR, Silero VAD v5, Wav2Lip).
 
 Single-click launch:
   - macOS (Apple Silicon, macOS 13+):
       Double-click Install-Yinyue.command (clears quarantine, installs Yinyue.app to ~/Applications, and opens it),
       OR run once in Terminal: xattr -dr com.apple.quarantine <this folder>  and double-click Yinyue.app.
-      macOS will ask for microphone permission on first voice use.
   - Linux (x86-64, Wayland/X11 + Vulkan):
       Double-click Yinyue, or run ./install-desktop.sh to add 銀月 to your desktop application menu.
   - Windows (x86-64, Windows 10/11):
-      Double-click Yinyue.exe (opens directly with no console window), or right-click Install-Shortcut.ps1 ->
-      "Run with PowerShell" to add Desktop and Start Menu shortcuts.
+      Double-click Yinyue.exe (console-less), or right-click Install-Shortcut.ps1 -> "Run with PowerShell".
 
 Startup check (CLI):
   - Linux:   ./Yinyue check
   - macOS:   ./Yinyue.app/Contents/MacOS/Yinyue check
   - Windows: .\Yinyue.exe check
 
-First start opens the window immediately while models and the voice service load in the background. OpenVINO caches
-compiled models in cache/ (OV_CACHE_DIR) so subsequent starts are much faster. On Linux and Windows, devices default
-to AUTO (uses Intel NPU/GPU when available and falls back cleanly to CPU).
-
 Settings: kiosk.env (inside Yinyue.app/Contents/Resources/kiosk.env on macOS).
-Logs & cache: logs/{app,voice}.log and cache/ next to the binary on Linux/Windows; macOS Yinyue.app stores logs and cache in ~/Library/Application Support/Yinyue (keeps the app bundle sealed and preserves cache across upgrades).
+Logs & cache: logs/app.log and cache/ next to the binary on Linux/Windows; macOS Yinyue.app uses ~/Library/Application Support/Yinyue.
 Web UI:   phones on the same LAN can open http://<this PC>:8090/ (set PORT=0 in kiosk.env to disable).
 EOF
 
