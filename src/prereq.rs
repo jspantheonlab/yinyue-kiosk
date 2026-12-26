@@ -690,6 +690,7 @@ pub fn run_streaming(avatar: &str, _opts: Options, mut on_check: impl FnMut(&Che
         }),
     }
 
+    crate::native::configure_ios_audio_session();
     let host = cpal::default_host();
     match host.default_output_device().and_then(|d| d.default_output_config().ok().map(|c| (d, c))) {
         Some((dev, cfg)) => {

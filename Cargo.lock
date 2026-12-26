@@ -395,6 +395,7 @@ dependencies = [
  "hound",
  "image",
  "libc",
+ "objc2-avf-audio",
  "openh264",
  "opentelemetry",
  "opentelemetry-otlp",

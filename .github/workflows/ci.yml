@@ -62,3 +62,9 @@ jobs:
         run: deploy/fetch.sh ios --w2l-only
       - name: build and package iOS app
         run: deploy/package-ios.sh --target device --release --no-sign --ipa
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Yinyue-ios
+          path: dist/Yinyue-ios.ipa
+          compression-level: 0
+          retention-days: 14

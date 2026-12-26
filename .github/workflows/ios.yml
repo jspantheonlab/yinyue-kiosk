@@ -1,0 +1,53 @@
+# Fast standalone iOS .ipa build for Sideloadly / AltStore / Xcode (runs on macos-15 only, no desktop matrix wait).
+name: ios-ipa
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional GitHub release tag (e.g. v0.2.0-ios) to publish Yinyue-ios.ipa as a direct download; leave empty for artifact only'
+        required: false
+        default: ''
+permissions:
+  contents: write
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  ios:
+    name: ios-ipa
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: fetch iOS Wav2Lip weights
+        run: deploy/fetch.sh ios --w2l-only
+      - name: build unsigned Yinyue-ios.ipa
+        run: deploy/package-ios.sh --target device --release --no-sign --ipa
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Yinyue-ios
+          path: dist/Yinyue-ios.ipa
+          compression-level: 0
+          retention-days: 14
+      - name: publish GitHub pre-release (optional)
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/Yinyue-ios.ipa --clobber
+          else
+            gh release create "$TAG" dist/Yinyue-ios.ipa --prerelease --target "$GITHUB_SHA" \
+              --title "銀月 iOS $TAG" \
+              --notes "Unsigned standalone offline iOS IPA (~120 MB) ready for Sideloadly / AltStore / Xcode on iPhone 15 Pro Max and iPhone Duo.
+
+          1. Open **Sideloadly** on macOS, connect your iPhone, drag \`Yinyue-ios.ipa\` in, and click **Start**.
+          2. On iPhone: **Settings → General → VPN & Device Management** → Trust your Apple ID developer certificate.
+          3. Launch **銀月** and tap **↓ Download Offline Models** once on Wi-Fi (~3.1 GB, stored in \`Documents/models/\`) or copy \`models/\` over USB via Finder File Sharing."
+          fi

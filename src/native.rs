@@ -209,12 +209,37 @@ fn build_app(state: View, kiosk: bool) -> App<View> {
     app
 }
 
+/// Configure iOS `AVAudioSession` for simultaneous speaker output and microphone capture
+/// (`PlayAndRecord` + `DefaultToSpeaker` + Bluetooth HFP/A2DP) before `cpal` queries or opens RemoteIO.
+/// Without this, iOS defaults to `SoloAmbient`, which reports 0 input channels and mutes when silent mode is on.
+#[cfg(target_os = "ios")]
+pub(crate) fn configure_ios_audio_session() {
+    use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryOptions, AVAudioSessionCategoryPlayAndRecord};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let session = AVAudioSession::sharedInstance();
+        if let Some(cat) = AVAudioSessionCategoryPlayAndRecord {
+            let opts = AVAudioSessionCategoryOptions::DefaultToSpeaker
+                | AVAudioSessionCategoryOptions::AllowBluetoothHFP
+                | AVAudioSessionCategoryOptions::AllowBluetoothA2DP;
+            if let Err(e) = session.setCategory_withOptions_error(cat, opts) {
+                crate::log!("ios: AVAudioSession setCategory failed: {e}");
+            }
+        }
+        if let Err(e) = session.setActive_error(true) {
+            crate::log!("ios: AVAudioSession setActive failed: {e}");
+        }
+    });
+}
+
 pub fn run(
     avatar_path: String,
     web_serving: Arc<AtomicBool>,
     rt: tokio::runtime::Handle,
     start: impl Fn(Report, String, Option<Arc<Avatar>>, LoaderHandle, tokio::runtime::Handle) + Send + Sync + 'static,
 ) -> Result<()> {
+    #[cfg(target_os = "ios")]
+    configure_ios_audio_session();
     let (ev_tx, ev_rx) = EvTx::channel();
     let player = Arc::new(stream::Player::default());
     let speaker = Speaker::start().map_err(|e| crate::log!("native: no speaker ({e:#}), running silent")).ok();
