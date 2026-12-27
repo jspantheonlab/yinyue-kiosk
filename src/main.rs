@@ -402,6 +402,85 @@ fn system_prompt(zh: bool, query: &str) -> String {
     }
 }
 
+/// Normalize common Traditional Chinese characters to Simplified so queries like "銀月" or "虛天殿" match `fanren.md`.
+fn normalize_zh(s: &str) -> String {
+    const PAIRS: &str = "萬万與与專专兩两喪丧豐丰臨临麗丽舉举義义樂乐習习書书亂乱爭争於于雲云僅仅從从們们優优傳传傷伤倫伦偽伪體体俠侠侶侣傾倾備备復复複复奪夺婦妇嬰婴寶宝實实尋寻壽寿盡尽儘尽層层屬属屢屡歲岁島岛巔巅師师帶带廣广莊庄應应異异歸归彎弯強强禦御憶忆懷怀態态戀恋惡恶驚惊慘惨戲戏戰战揚扬護护報报擔担損损撿捡據据搶抢攝摄敵敌數数斬斩斷断無无舊旧時时顯显晉晋曉晓術术機机殺杀雜杂來来楊杨極极楓枫棲栖樣样樁桩夢梦歡欢殘残毀毁氣气沒没渾浑濃浓淵渊溫温滅灭靈灵煉炼煙烟燄焰愛爱牽牵獨独獵猎貓猫環环現现瓏珑瑤瑶電电畫画盤盘眾众禮礼禍祸離离種种積积稱称穩稳築筑級级約约紅红純纯線线終终絆绊經经結结給给絕绝統统續续維维綠绿緣缘縫缝網网羅罗羈羁聯联聰聪膚肤勝胜脈脉脫脱節节薦荐蕩荡藥药獲获藍蓝蘊蕴虛虚蟲虫雖虽蠻蛮蟄蛰蟬蝉見见規规視视覺觉覬觊覦觎認认讓让記记講讲許许訣诀識识訴诉語语說说話话請请諾诺誰谁調调謀谋諧谐謹谨質质費费資资贈赠趕赶趨趋蹤踪軀躯軋轧軌轨轉转輪轮輕轻載载輔辅輩辈邊边遼辽達达過过還还這这進进遠远連连跡迹遺遗釋释裏里裡里銀银鋪铺鋒锋錯错鐧锏鍵键鎮镇鏡镜長长門门閉闭問问闖闯間间聞闻闊阔闕阙陽阳陰阴陣阵階阶陸陆陳陈險险隨随隱隐難难霧雾韌韧韓韩頂顶順顺須须鬚须頗颇頸颈顏颜題题風风飛飞飾饰馳驰駭骇黃黄齊齐龍龙麼么為为係系繫系個个會会點点對对關关發发髮发變变處处後后歷历厲厉開开製制劃划衝冲沖冲準准遊游隻只幹干臺台劇剧國国蘭兰墜坠塢坞劍剑鳳凤獸兽鬥斗嗎吗昇升動动觀观學学";
+    s.chars()
+        .map(|c| {
+            let mut it = PAIRS.chars();
+            while let (Some(t), Some(simp)) = (it.next(), it.next()) {
+                if c == t {
+                    return simp;
+                }
+            }
+            c
+        })
+        .collect()
+}
+
+/// Map common English Fanren terms to Simplified Chinese keywords so English queries pull the right sections.
+fn english_query_hints(q_lower: &str) -> String {
+    const HINTS: &[(&str, &str)] = &[
+        ("yinyue", "银月"),
+        ("linglong", "银月 玲珑 昆吾山"),
+        ("silver moon", "银月"),
+        ("fox", "银月 狐耳 四瞳灵狐"),
+        ("wolf", "银月 银月狼族"),
+        ("han li", "韩立"),
+        ("green bottle", "掌天瓶 小绿瓶"),
+        ("bottle", "掌天瓶 小绿瓶"),
+        ("bamboo", "青竹蜂云剑"),
+        ("sword", "青竹蜂云剑 青元剑诀"),
+        ("cauldron", "虚天鼎 虚天殿"),
+        ("wings", "风雷翅"),
+        ("treasure", "法宝 通天灵宝"),
+        ("artifact", "法宝 通天灵宝"),
+        ("beetle", "噬金虫"),
+        ("bug", "噬金虫 六翼霜蚣"),
+        ("insect", "噬金虫 六翼霜蚣"),
+        ("pet", "灵虫灵兽 噬金虫 啼魂兽"),
+        ("puppet", "傀儡术 大衍神君"),
+        ("technique", "功法 秘术 大衍诀 青元剑诀"),
+        ("cultivation", "修炼境界 灵根"),
+        ("realm", "修炼境界 炼气 筑基 结丹 元婴 化神"),
+        ("stage", "修炼境界"),
+        ("level", "修炼境界"),
+        ("spirit root", "灵根 伪灵根"),
+        ("nangong", "南宫婉"),
+        ("ziling", "紫灵 汪凝"),
+        ("yuanyao", "元瑶 啼魂兽"),
+        ("mo caihuan", "墨彩环"),
+        ("li feiyu", "厉飞雨"),
+        ("doctor mo", "墨居仁 墨大夫"),
+        ("donghua", "动画 慕兰之战"),
+        ("anime", "动画 慕兰之战"),
+        ("novel", "原著小说 忘语 凡人修仙传"),
+        ("author", "忘语 原著小说"),
+        ("drama", "真人剧 杨洋"),
+        ("mulan", "慕兰之战 黄龙山"),
+        ("star sea", "乱星海 虚天殿"),
+        ("heavenly south", "天南 越国七派 魔道六宗"),
+        ("great jin", "大晋 昆吾山"),
+        ("kunwu", "昆吾山 镇魔塔 元刹圣祖"),
+        ("spirit world", "飞升灵界 灵界"),
+        ("seven mysteries", "七玄门 墨大夫"),
+        ("yellow maple", "黄枫谷 越国七派"),
+        ("bloody forbidden", "血色禁地 南宫婉"),
+        ("fallen devil", "坠魔谷"),
+        ("meme", "名梗 韩跑跑 厉飞雨"),
+    ];
+    let mut extra = String::new();
+    for (en, zh) in HINTS {
+        if q_lower.contains(en) {
+            if !extra.is_empty() {
+                extra.push(' ');
+            }
+            extra.push_str(zh);
+        }
+    }
+    extra
+}
+
 /// Extract Chinese character bigrams and ASCII words (>=2 chars) for lightweight section matching.
 fn query_terms(query: &str) -> Vec<String> {
     let mut terms = Vec::new();
@@ -438,56 +517,118 @@ fn query_terms(query: &str) -> Vec<String> {
 /// identity bullet so persona stays consistent even on short greetings or unrelated questions.
 fn select_knowledge(md: &str, query: &str) -> String {
     let trimmed = md.trim();
-    if env("KNOWLEDGE_FULL", "") == "1" || query.trim().is_empty() || trimmed.chars().count() <= 400 {
+    if env("KNOWLEDGE_FULL", "") == "1" || trimmed.chars().count() <= 400 {
         return trimmed.to_string();
     }
     let mut sections: Vec<(&str, &str)> = Vec::new(); // (heading, full_section)
-    let mut rest = trimmed;
-    while let Some(pos) = rest.find("\n## ") {
-        let after = &rest[pos + 1..];
-        let next = after[3..].find("\n## ").map(|n| n + 3).unwrap_or(after.len());
-        let sec = after[..next].trim();
-        let heading = sec.lines().next().unwrap_or("");
-        sections.push((heading, sec));
-        rest = &after[next..];
+    let first = if trimmed.starts_with("## ") {
+        Some(0)
+    } else {
+        trimmed.find("\n## ").map(|p| p + 1)
+    };
+    if let Some(start) = first {
+        let mut rest = &trimmed[start..];
+        while !rest.is_empty() {
+            let next = rest
+                .get(3..)
+                .and_then(|r| r.find("\n## "))
+                .map(|n| n + 3)
+                .unwrap_or(rest.len());
+            let sec = rest[..next].trim();
+            let heading = sec.lines().next().unwrap_or("");
+            sections.push((heading, sec));
+            rest = rest[next..].trim_start_matches('\n');
+        }
     }
     if sections.is_empty() {
         return trimmed.to_string();
     }
+    let self_idx = sections.iter().position(|(h, _)| h.contains("银月"));
+    if query.trim().is_empty() {
+        return self_idx
+            .map(|i| sections[i].1.to_string())
+            .unwrap_or_else(|| sections[0].1.to_string());
+    }
 
-    let q_lower = query.to_ascii_lowercase();
-    let terms = query_terms(query);
-    let asks_self = ["你自己", "介绍", "你是谁", "叫什么", "本名", "身份", "银月", "銀月", "玲珑", "狐", "狼", "器灵", "who are you", "yourself", "yinyue"]
+    let norm = normalize_zh(query);
+    let q_lower = norm.to_ascii_lowercase();
+    let hints = english_query_hints(&q_lower);
+    let search_text = if hints.is_empty() { norm } else { format!("{norm} {hints}") };
+    let terms = query_terms(&search_text);
+    let asks_self = [
+        "你自己", "自我介绍", "你是谁", "叫什么", "本名", "身份", "银月", "玲珑", "狐", "狼", "器灵",
+        "你和", "和你", "who are you", "yourself", "yinyue", "linglong",
+    ]
+    .iter()
+    .any(|k| q_lower.contains(k));
+
+    let meta: Vec<(String, String, String)> = sections
         .iter()
-        .any(|k| q_lower.contains(k));
+        .map(|(heading, body)| {
+            let h_low = heading.to_ascii_lowercase();
+            let b_low = body.to_ascii_lowercase();
+            let labels = body
+                .lines()
+                .filter_map(|l| {
+                    let t = l.trim_start().strip_prefix("- ")?;
+                    let end = t.find('：').or_else(|| t.find(':')).unwrap_or(t.len());
+                    Some(t[..end].to_ascii_lowercase())
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (h_low, labels, b_low)
+        })
+        .collect();
+
+    // Inverse-document-frequency term weights so ubiquitous names (e.g. "韩立") do not drown out specific topics.
+    let term_weights: Vec<(&str, usize, usize)> = terms
+        .iter()
+        .filter_map(|t| {
+            let df = meta.iter().filter(|(_, _, b)| b.contains(t.as_str())).count();
+            if df == 0 {
+                return None;
+            }
+            let w = match df {
+                1 => 5,
+                2 => 4,
+                3..=4 => 3,
+                5..=7 => 2,
+                _ => 1,
+            };
+            Some((t.as_str(), df, w))
+        })
+        .collect();
 
     let mut scored: Vec<(usize, usize)> = sections
         .iter()
         .enumerate()
-        .map(|(i, (heading, body))| {
-            let h_low = heading.to_ascii_lowercase();
-            let b_low = body.to_ascii_lowercase();
+        .map(|(i, (heading, _))| {
+            let (h_low, labels, b_low) = &meta[i];
             let mut score = 0usize;
-            for t in &terms {
-                if h_low.contains(t.as_str()) {
-                    score += 3;
-                } else if b_low.contains(t.as_str()) {
-                    score += 1;
+            for &(t, df, w) in &term_weights {
+                if h_low.contains(t) {
+                    score += if df > 7 { 3 } else { w * 3 };
+                } else if labels.contains(t) {
+                    score += if df > 7 { 2 } else { w * 3 };
+                } else if b_low.contains(t) {
+                    score += w;
                 }
             }
-            if asks_self && heading.contains("银月") {
-                score += 6;
+            if asks_self {
+                if heading.contains("我自己") {
+                    score += 10;
+                } else if heading.contains("银月") {
+                    score += 4;
+                }
             }
             (i, score)
         })
         .filter(|(_, s)| *s > 0)
         .collect();
     scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut chosen: Vec<usize> = scored.into_iter().take(2).map(|(i, _)| i).collect();
-    chosen.sort_unstable();
+    let chosen: Vec<usize> = scored.into_iter().take(2).map(|(i, _)| i).collect();
 
     let mut out = Vec::new();
-    let self_idx = sections.iter().position(|(h, _)| h.contains("银月"));
     if let Some(si) = self_idx {
         if !chosen.contains(&si) {
             if let Some(id_line) = sections[si].1.lines().find(|l| l.trim_start().starts_with("- ")) {
@@ -1565,14 +1706,30 @@ mod tests {
     #[test]
     fn selects_relevant_knowledge_sections() {
         let md = std::fs::read_to_string("assets/knowledge/fanren.md").unwrap();
+        let empty = select_knowledge(&md, "");
+        assert!(empty.contains("银月狼族") && empty.chars().count() < md.chars().count() / 3);
         let unrelated = select_knowledge(&md, "附近有什么好吃的餐厅推荐吗？");
         assert!(unrelated.contains("银月"), "must keep core identity");
         assert!(unrelated.chars().count() < md.chars().count() / 3, "unrelated query should shrink prompt drastically");
         let self_q = select_knowledge(&md, "请简单介绍一下你自己");
         assert!(self_q.contains("银月狼族") && self_q.contains("青竹蜂云剑"));
         assert!(!self_q.contains("黄龙山之战"), "should omit unrelated war section");
+        let bond_q = select_knowledge(&md, "你和韩立是什么关系？");
+        assert!(bond_q.contains("青竹蜂云剑") && bond_q.contains("慕沛灵"));
         let war_q = select_knowledge(&md, "慕兰之战讲了什么？");
         assert!(war_q.contains("黄龙山之战"));
+        let gear_q = select_knowledge(&md, "韩立的噬金虫和风雷翅有什么用？");
+        assert!(gear_q.contains("风雷翅") && gear_q.contains("噬金虫") && gear_q.contains("风希"));
+        let realm_q = select_knowledge(&md, "凡人修仙传有哪些修炼境界和灵根？");
+        assert!(realm_q.contains("炼气") && realm_q.contains("化神") && realm_q.contains("四属性伪灵根"));
+        let trad_q = select_knowledge(&md, "韓立在虛天殿得到了什麼法寶？");
+        assert!(trad_q.contains("虚天鼎") && trad_q.contains("乾蓝冰焰"));
+        let trad_self = select_knowledge(&md, "銀月和玲瓏是什麼關係？");
+        assert!(trad_self.contains("雪玲") && trad_self.contains("珑梦"));
+        let en_q = select_knowledge(&md, "Tell me about Han Li's green bottle and cultivation realms");
+        assert!(en_q.contains("掌天瓶") && en_q.contains("炼气"));
+        let en_nw = select_knowledge(&md, "Who is Nangong Wan?");
+        assert!(en_nw.contains("掩月宗") && en_nw.contains("素女轮回功"));
     }
 
     #[cfg(not(target_os = "ios"))]
