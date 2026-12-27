@@ -55,6 +55,7 @@ deploy/fetch.sh ios --w2l-only && deploy/package-ios.sh --target device --releas
 - `BACKEND=auto|metal|openvino` (default `auto`: uses Rust Metal GPU on Apple Silicon when GGUF/Qwen3-TTS weights are present)
 - `OV_DEVICE`, `LLM_DEVICE`, `ASR_DEVICE`, `SR_DEVICE`, `TTS_DEVICE`: `AUTO`, `CPU`, `GPU`, or `NPU`
 - `OV_CACHE_DIR=cache` (`""` = off), `SR_MODEL=` (`""` = off), `KNOWLEDGE_FULL=1`, `PORT=8090` (`0` = off), `KIOSK=1`
+- `VIDEO_CODEC=auto|av1|h264|openh264` (default `auto`: WebRTC negotiates Intel VAAPI hardware AV1 when client supports it, falling back to VAAPI H.264 and CPU OpenH264), `VAAPI_DEVICE=/dev/dri/renderD128`
 - `METAL_LLM_MODEL`, `METAL_LLM_TOKENIZER`, `METAL_TTS_MODEL`, `LLM_MODEL`, `ASR_MODEL`, `TTS_MODEL`, `VAD_MODEL`, `W2L_MODEL`, `AVATAR`, `VOICE`, `KNOWLEDGE`
 - `LLM_URL`, `LLM_API_MODEL`, `LLM_API_KEY`, `TTS_URL`, `ASR_URL` (optional external HTTP backends)
 - `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` (optional OpenTelemetry traces/metrics/logs; Grafana dashboard in `deploy/grafana/kiosk.json`)
